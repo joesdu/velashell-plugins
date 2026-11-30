@@ -1,6 +1,6 @@
 {
   "id": "velashell.rdp",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "displayName": "Remote Desktop",
   "description": "Managed RDP desktop with keyboard, mouse, window-matching dynamic resolution, experience options (audio, wallpaper, animations) and optional bidirectional text, image and file clipboard and explicit drive mappings.",
   "publisher": "velashell",
