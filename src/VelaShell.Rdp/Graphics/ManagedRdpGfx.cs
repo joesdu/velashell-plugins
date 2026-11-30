@@ -22,9 +22,14 @@ internal sealed class ManagedRdpGfx : IRdpGfxBackend
     private uint _version, _capFlags, _frameId, _decodedFrames;
     private Rect _dirty;
     private readonly Action<string>? _log;
+    private readonly bool _enableAvc;
 
-    internal ManagedRdpGfx(int width, int height, Action<string>? log = null)
+    internal ManagedRdpGfx(int width, int height, Action<string>? log)
+        : this(width, height, false, log) { }
+
+    internal ManagedRdpGfx(int width, int height, bool enableAvc = false, Action<string>? log = null)
     {
+        _enableAvc = enableAvc;
         _log = log;
         ValidateDimensions(width, height);
         OutputWidth = width; OutputHeight = height;
@@ -104,7 +109,13 @@ internal sealed class ManagedRdpGfx : IRdpGfxBackend
         {
             int size = version == 0xa0100 ? 16 : 4;
             Put32(caps, offset, version); Put32(caps, offset + 4, (uint)size);
-            if (size == 4) { Put32(caps, offset + 8, version == 0x80105 ? 0x12u : version == 0xa0301 ? 0u : 2u); }
+            if (size == 4)
+            {
+                uint flags = version == 0x80105
+                    ? 2u | (_enableAvc ? 0x10u : 0u)
+                    : version == 0xa0301 ? 0u : 2u | (_enableAvc ? 0u : 0x20u);
+                Put32(caps, offset + 8, flags);
+            }
             offset += 8 + size;
         }
         Enqueue(caps);
@@ -299,7 +310,7 @@ internal sealed class ManagedRdpGfx : IRdpGfxBackend
         if (_codecsSeen.Add(codec))
         {
             // Field diagnostics: which codecs this server actually uses (stale-block reports depend on it).
-            Log($"codec 0x{codec:X4} ({CodecName(codec)}) first used on surface {id}");
+            Log($"RDP GFX surface codec 0x{codec:X4} ({CodecName(codec)}) first used on surface {id}");
         }
         _codecs.Decode(new GfxDecodeRequest(id, context, codec, format, rectangle.Left, rectangle.Top,
             rectangle.Right, rectangle.Bottom, reader.Bytes((int)length).ToArray(), surface._pixels, surface._width, surface._height));

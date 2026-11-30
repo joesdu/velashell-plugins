@@ -20,6 +20,7 @@ internal sealed partial class Framebuffer
 
     private readonly Lock _gate = new();
     private int _dirtyLeft, _dirtyTop, _dirtyRight, _dirtyBottom;   // exclusive right/bottom; empty when right <= left
+    private RdpFrameRegion _previousPresented;
 
     internal Framebuffer(int width, int height)
     {
@@ -181,6 +182,16 @@ internal sealed partial class Framebuffer
                 return default;
             }
 
+            // Keep the area presented last in the next changed copy. This protects the retained UI bitmap when a
+            // producer moves or clears a region: its old pixels are refreshed together with the new dirty bounds.
+            if (!_previousPresented.IsEmpty
+                && (_dirtyLeft > _previousPresented.X || _dirtyTop > _previousPresented.Y
+                    || _dirtyRight < _previousPresented.X + _previousPresented.Width
+                    || _dirtyBottom < _previousPresented.Y + _previousPresented.Height))
+            {
+                Union(_previousPresented.X, _previousPresented.Y,
+                    _previousPresented.X + _previousPresented.Width, _previousPresented.Y + _previousPresented.Height);
+            }
             var region = new RdpFrameRegion(_dirtyLeft, _dirtyTop, _dirtyRight - _dirtyLeft, _dirtyBottom - _dirtyTop);
             int rowBytes = region.Width * 4;
             for (int y = region.Y; y < region.Y + region.Height; y++)
@@ -189,6 +200,8 @@ internal sealed partial class Framebuffer
             }
 
             _dirtyLeft = _dirtyTop = _dirtyRight = _dirtyBottom = 0;
+            _previousPresented = full || (region.X == 0 && region.Y == 0 && region.Width == Width && region.Height == Height)
+                ? default : region;
             return region;
         }
     }
@@ -199,6 +212,7 @@ internal sealed partial class Framebuffer
         lock (_gate)
         {
             _dirtyLeft = _dirtyTop = _dirtyRight = _dirtyBottom = 0;
+            _previousPresented = default;
             return (byte[])Bgra.Clone();
         }
     }

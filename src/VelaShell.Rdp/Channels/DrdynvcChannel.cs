@@ -279,14 +279,14 @@ internal sealed partial class DrdynvcChannel
     /// Buffered until the Display Control channel reports its capabilities; a no-op if the server
     /// never opens the channel (the desktop then stays at the negotiated size, scaled to fit).
     /// </summary>
-    internal Task RequestResizeAsync(int width, int height, int scale = 100)
+    internal Task RequestResizeAsync(int width, int height, int scale = 100, CancellationToken cancellationToken = default)
     {
         width = Clamp(width) & ~1;   // MS-RDPEDISP: the width must be even; the height need not be
         height = Clamp(height);
-        return RequestMonitorLayoutAsync(RdpMonitorLayout.Single(width, height), scale);
+        return RequestMonitorLayoutAsync(RdpMonitorLayout.Single(width, height), scale, cancellationToken);
     }
 
-    internal async Task RequestMonitorLayoutAsync(RdpMonitorLayout layout, int scale = 100)
+    internal async Task RequestMonitorLayoutAsync(RdpMonitorLayout layout, int scale = 100, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(layout);
         if (!_displayEnabled)
@@ -295,7 +295,7 @@ internal sealed partial class DrdynvcChannel
         }
 
         scale = RdpScale.Clamp(scale);
-        await _sendGate.WaitAsync(_ct).ConfigureAwait(false);
+        await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             byte[]? frame = null;
@@ -321,7 +321,7 @@ internal sealed partial class DrdynvcChannel
 
                 _lastSent = frame;
             }
-            await _send(frame, _ct).ConfigureAwait(false);
+            await _send(frame, cancellationToken).ConfigureAwait(false);
         }
         finally { _ = _sendGate.Release(); }
     }

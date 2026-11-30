@@ -704,18 +704,18 @@ public sealed partial class RdpManagedSession : IRdpSession, IRdpPointerSource, 
 
     /// <summary>Asks the server, via the display-control channel, to resize the desktop to match the view.</summary>
     public Task RequestResizeAsync(int width, int height, CancellationToken cancellationToken) =>
-        _drdynvc?.RequestResizeAsync(width, height) ?? Task.CompletedTask;
+        _drdynvc?.RequestResizeAsync(width, height, cancellationToken: cancellationToken) ?? Task.CompletedTask;
 
     /// <summary>
     /// Like <see cref="RequestResizeAsync(int, int, CancellationToken)"/>, also passing the display scale in percent
     /// (150 for a 150% local display) so the remote UI renders at the local text size.
     /// </summary>
     public Task RequestResizeAsync(int width, int height, int scalePercent, CancellationToken cancellationToken = default) =>
-        _drdynvc?.RequestResizeAsync(width, height, scalePercent) ?? Task.CompletedTask;
+        _drdynvc?.RequestResizeAsync(width, height, scalePercent, cancellationToken) ?? Task.CompletedTask;
 
     /// <summary>Requests a multi-monitor virtual desktop layout through MS-RDPEDISP.</summary>
     public Task RequestMonitorLayoutAsync(RdpMonitorLayout layout, int scalePercent = 100, CancellationToken cancellationToken = default) =>
-        _drdynvc?.RequestMonitorLayoutAsync(layout, scalePercent) ?? Task.CompletedTask;
+        _drdynvc?.RequestMonitorLayoutAsync(layout, scalePercent, cancellationToken) ?? Task.CompletedTask;
 
     public Task SetDisplayUpdatesAsync(bool visible, CancellationToken cancellationToken = default) => Guard(async () =>
     {

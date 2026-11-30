@@ -33,7 +33,9 @@ internal sealed record RdpSettings(string Domain, int Width, int Height, int Tim
         SmartCardKey = "smartCard", RemoteAppProgramKey = "remoteAppProgram", RemoteAppArgumentsKey = "remoteAppArguments",
         RemoteAppWorkingDirectoryKey = "remoteAppWorkingDirectory";
     internal bool EnableGraphicsPipeline { get; init; } = true;
+    internal bool EnableAvc { get; init; }
     internal const string GraphicsModeKey = "graphicsMode";
+    internal const string AvcKey = "avc";
     internal RdpTransportMode Transport { get; init; } = RdpTransportMode.Auto;
     internal bool AdaptiveNetwork { get; init; } = true;
     internal const string TransportKey = "transport", AdaptiveNetworkKey = "adaptiveNetwork";
@@ -221,6 +223,7 @@ internal sealed record RdpSettings(string Domain, int Width, int Height, int Tim
             "classic" => false,
             _ => throw new ProtocolConnectionException(loc.Format("Invalid", GraphicsModeKey))
         };
+        bool avc = Flag(AvcKey);
         int colorDepth = request.GetString(ColorDepthKey).Trim() switch
         {
             "" => DefaultColorDepth,
@@ -285,6 +288,7 @@ internal sealed record RdpSettings(string Domain, int Width, int Height, int Tim
             RemoteApp = remoteApp,
             SmartCardRedirection = Flag(SmartCardKey),
             EnableGraphicsPipeline = graphics,
+            EnableAvc = avc,
             Transport = request.GetString(TransportKey).Trim().ToLowerInvariant() switch
             {
                 "" or "auto" => RdpTransportMode.Auto,
@@ -459,6 +463,15 @@ internal sealed record RdpSettings(string Domain, int Width, int Height, int Tim
             DefaultValue = "auto",
             Page = ExperiencePage,
             Choices = [new("auto", loc["GraphicsAuto"]), new("classic", loc["GraphicsClassic"])]
+        });
+        fields.Add(new()
+        {
+            Key = AvcKey,
+            Label = loc["Avc"],
+            Hint = loc["AvcHint"],
+            Kind = ProtocolSettingKind.Boolean,
+            DefaultValue = "false",
+            Page = ExperiencePage
         });
         fields.Add(new()
         {

@@ -17,7 +17,33 @@ internal static class RdpClipboardCodec
     internal const uint Png = 0xC001;
     internal const uint FileGroup = 0xC002;
     internal const uint FileContents = 0xC003;
+    internal const uint Html = 0xC004;
+    internal const uint Rtf = 0xC005;
     private static readonly UnicodeEncoding StrictUnicode = new(false, false, true);
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    internal static byte[] EncodeRichText(string text)
+    {
+        if (text.Contains('\0')) { throw new InvalidDataException("Clipboard rich text contains a NUL character."); }
+        byte[] data;
+        try { data = StrictUtf8.GetBytes(text); }
+        catch (EncoderFallbackException ex) { throw new InvalidDataException("Clipboard rich text is invalid.", ex); }
+        if (data.Length > MaxPayload) { throw new InvalidDataException("Clipboard rich text is too large."); }
+        return data;
+    }
+
+    internal static byte[] EncodeRichTextBytes(byte[] data)
+    {
+        if (data.Length > MaxPayload) { throw new InvalidDataException("Clipboard rich text is too large."); }
+        return data.ToArray();
+    }
+
+    internal static string DecodeRichText(byte[] data)
+    {
+        if (data.Length > MaxPayload) { throw new InvalidDataException("Clipboard rich text is too large."); }
+        try { return StrictUtf8.GetString(data); }
+        catch (DecoderFallbackException ex) { throw new InvalidDataException("Clipboard rich text is invalid.", ex); }
+    }
 
     internal static byte[] EncodeText(string text)
     {

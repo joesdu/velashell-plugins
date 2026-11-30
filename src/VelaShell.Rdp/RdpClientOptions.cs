@@ -109,11 +109,17 @@ public sealed record RdpClientOptions
     public bool DrawingOrders { get; init; } = true;
 
     /// <summary>
-    /// Offer the managed RDP graphics pipeline, including H.264 AVC420/AVC444/AVC444v2.
-    /// Defaults to true; false selects classic graphics. A server may still choose classic graphics.
-    /// Graphics failures after negotiation end the session.
+    /// Offer the managed RDP graphics pipeline. Defaults to true; false selects classic graphics. A server may still
+    /// choose classic graphics. Graphics failures after negotiation end the session.
     /// </summary>
     public bool EnableGraphicsPipeline { get; init; } = true;
+
+    /// <summary>
+    /// Request H.264 AVC420/AVC444/AVC444v2 capability sets when the managed graphics pipeline is enabled.
+    /// Defaults to false so AVC is never advertised accidentally; enabling the graphics pipeline alone remains
+    /// compatible with servers that use the lossless codecs.
+    /// </summary>
+    public bool EnableAvc { get; init; }
 
     /// <summary>Optional graphics initialization/failure diagnostics, called on background threads.</summary>
     public Action<string>? GraphicsLog { get; init; }

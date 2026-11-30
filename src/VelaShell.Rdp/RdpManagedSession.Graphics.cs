@@ -18,9 +18,11 @@ public sealed partial class RdpManagedSession
         }
         int width = options.MonitorLayout?.DesktopWidth ?? options.Width;
         int height = options.MonitorLayout?.DesktopHeight ?? options.Height;
-        IRdpGfxBackend backend = (factory ?? ((w, h) => new ManagedRdpGfx(w, h,
+        IRdpGfxBackend backend = (factory ?? ((w, h) => new ManagedRdpGfx(w, h, options.EnableAvc,
             message => GraphicsDiagnostic(options.GraphicsLog, message))))(width, height);
-        GraphicsDiagnostic(options.GraphicsLog, "managed graphics pipeline ready; offering RDPGFX with AVC420/AVC444/AVC444v2");
+        GraphicsDiagnostic(options.GraphicsLog, options.EnableAvc
+            ? "managed graphics pipeline ready; offering RDPGFX with AVC420/AVC444/AVC444v2"
+            : "managed graphics pipeline ready; AVC disabled");
         return backend;
     }
 

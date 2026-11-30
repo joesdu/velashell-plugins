@@ -10,7 +10,7 @@ namespace VelaShell.Plugin.Rdp.Tests;
 public sealed class ManagedRdpGfxTests
 {
     [TestMethod]
-    public void CapabilityNegotiationOffersAvcAndUnknownVersionsDoNotActivateGraphics()
+    public void CapabilityNegotiationDefaultsAvcOffAndCanOptIn()
     {
         using var gfx = new ManagedRdpGfx(2, 1);
         gfx.Open();
@@ -24,11 +24,24 @@ public sealed class ManagedRdpGfxTests
             int size = (int)BinaryPrimitives.ReadUInt32LittleEndian(caps.AsSpan(offset + 4));
             Assert.AreEqual(version == 0xa0100 ? 16 : 4, size);
             uint flags = BinaryPrimitives.ReadUInt32LittleEndian(caps.AsSpan(offset + 8));
-            Assert.AreEqual(0u, flags & 0x20);
-            if (version == 0x80105) { Assert.AreEqual(0x10u, flags & 0x10); }
+            if (version == 0x80105) { Assert.AreEqual(0u, flags & 0x10); }
+            else if (version is not (0xa0100 or 0xa0301)) { Assert.AreEqual(0x20u, flags & 0x20); }
             offset += 8 + size;
         }
         Assert.AreEqual(caps.Length, offset);
+        using var avc = new ManagedRdpGfx(2, 1, true);
+        avc.Open();
+        byte[] avcCaps = avc.ReadResponse()!;
+        int avcCount = BinaryPrimitives.ReadUInt16LittleEndian(avcCaps.AsSpan(8));
+        int avcOffset = 10;
+        for (int i = 0; i < avcCount; i++)
+        {
+            uint version = BinaryPrimitives.ReadUInt32LittleEndian(avcCaps.AsSpan(avcOffset));
+            uint flags = BinaryPrimitives.ReadUInt32LittleEndian(avcCaps.AsSpan(avcOffset + 8));
+            if (version == 0x80105) { Assert.AreEqual(0x10u, flags & 0x10); }
+            else if (version != 0xa0100) { Assert.AreEqual(0u, flags & 0x20); }
+            avcOffset += 8 + (int)BinaryPrimitives.ReadUInt32LittleEndian(avcCaps.AsSpan(avcOffset + 4));
+        }
         gfx.Feed(Packet(Confirm()));
         Assert.IsFalse(gfx.TryGetFrame(out _));
         Assert.IsNull(gfx.ReadResponse(), "Without persistent bitmaps there must be no cache-import request.");
