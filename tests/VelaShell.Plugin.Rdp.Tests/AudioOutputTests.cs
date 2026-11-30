@@ -68,6 +68,20 @@ public sealed class AudioOutputTests
     }
 
     [TestMethod]
+    public async Task LongServerBlocksCanQueueASuccessorBeforeTheDeviceClockAdvances()
+    {
+        var device = new FakeDevice { _framesPerStart = 8192 };
+        using var output = new NativeAudioOutput(device);
+        var format = new AudioFormat(2, 44100, 16);
+        Task first = output.PlayAsync(format, new byte[32768], default);
+        Task second = output.PlayAsync(format, new byte[32768], default);
+        await device._secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.IsFalse(first.IsCompleted);
+        device._complete = true;
+        await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [TestMethod]
     public async Task CloseCancelsAllInFlightBuffersAndReopensWithDifferentFormat()
     {
         var device = new FakeDevice();
@@ -110,19 +124,19 @@ public sealed class AudioOutputTests
     }
 
     [TestMethod]
-    public async Task QueueBudgetIncludesBuffersAlreadyTakenByWorker()
+    public async Task QueueBudgetWaitsForBuffersAlreadyTakenByWorker()
     {
         var device = new FakeDevice();
         using var output = new NativeAudioOutput(device);
         Task[] playing = [.. Enumerable.Range(0, 3).Select(_ => output.PlayAsync(Stereo, new byte[3840], default))];
         await device._multipleStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        _ = await Assert.ThrowsExactlyAsync<IOException>(() => output.PlayAsync(Stereo, new byte[384000], default));
+        Task large = output.PlayAsync(Stereo, new byte[384000], default);
+        await Task.Delay(50);
+        Assert.IsFalse(large.IsCompleted);
+        device._complete = true;
+        await Task.WhenAll(playing).WaitAsync(TimeSpan.FromSeconds(2));
+        await large.WaitAsync(TimeSpan.FromSeconds(2));
         output.Dispose();
-        foreach (Task task in playing)
-        {
-            _ = await Assert.ThrowsAsync<OperationCanceledException>(() => task);
-        }
-
         await output.Completion.WaitAsync(TimeSpan.FromSeconds(2));
     }
 
@@ -453,7 +467,8 @@ public sealed class AudioOutputTests
         internal readonly List<AudioFormat> _opens = [];
         internal readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource _multipleStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal int _permittedCompletions;
+        internal int _permittedCompletions, _framesPerStart;
+        internal readonly TaskCompletionSource _secondStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource _openEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal volatile bool _complete;
@@ -478,12 +493,13 @@ public sealed class AudioOutputTests
 
             _starts++;
             _ = _started.TrySetResult();
+            if (_starts == 2) { _ = _secondStarted.TrySetResult(); }
             if (_starts >= 3)
             {
                 _ = _multipleStarted.TrySetResult();
             }
         }
-        public long PendingFrames => 0;
+        public long PendingFrames => _complete ? 0 : _starts * _framesPerStart;
         public bool IsComplete()
         {
             if (_complete)

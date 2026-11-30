@@ -54,6 +54,45 @@ public sealed class AudioPlayoutTimingTests
     }
 
     [TestMethod]
+    public void LongBlocksRetainEnoughHeadroomForAShortArrivalSlip()
+    {
+        const double block = 32768 * 1000.0 / (44100 * 4);
+        var timing = new AudioPlayoutTiming();
+        double reserve = 160;
+        // Equal device/server clocks; after three minutes a single Wave arrives 100 ms late.
+        for (int i = 0; i < 970; i++)
+        {
+            double rate = timing.UpdateRate(reserve, block);
+            reserve += block / (1 + rate) - block;
+        }
+        Assert.IsGreaterThan(100.0, reserve, "The playout clock consumed the jitter reserve.");
+        Assert.IsLessThan(block, reserve, "Regular arrivals must not build a growing latency tail.");
+        for (int i = 0; i < 200; i++) { _ = timing.UpdateRate(300, block); }
+        Assert.IsGreaterThan(0.0, timing.RateCorrection);
+        Assert.IsLessThanOrEqualTo(0.0, timing.UpdateRate(35, block), "Do not accelerate after the reserve collapses.");
+    }
+
+    [TestMethod]
+    public void LongWavePlaybackSurvivesObservedLanArrivalSlipsWithoutAddingAThirdBlock()
+    {
+        const double block = 32768 * 1000.0 / (44100 * 4);
+        var timing = new AudioPlayoutTiming();
+        double reserve = 120, precedingSlip = 0;
+        for (int i = 0; i < 1350; i++)
+        {
+            // Three minutes of steady playback, then the two late Waves from the LAN trace.
+            // A late Wave is followed by an on-time Wave, not a permanent shift of the sender clock.
+            double slip = i switch { 970 => 158, 1051 => 146, _ => 0 };
+            reserve += precedingSlip - slip;
+            Assert.IsGreaterThan(0.0, reserve, $"Device drained at Wave {i}.");
+            double rate = timing.UpdateRate(reserve, block);
+            reserve += block / (1 + rate) - block;
+            Assert.IsLessThan(2 * block, reserve + block, "Two submitted Waves must suffice.");
+            precedingSlip = slip;
+        }
+    }
+
+    [TestMethod]
     [DataRow(1, 8, 100)]
     [DataRow(2, 16, 100)]
     [DataRow(1, 8, 0)]

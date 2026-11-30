@@ -107,7 +107,7 @@ public sealed class RdpSettingsTests
     public void ExperienceTogglesDefaultToTheBandwidthSavingProfile()
     {
         var settings = RdpSettings.From(Request(), new("en"));
-        Assert.IsFalse(settings.Audio);
+        Assert.IsTrue(settings.Audio);
         Assert.AreEqual(
             RdpPerformanceFlags.DisableWallpaper | RdpPerformanceFlags.DisableFullWindowDrag
                 | RdpPerformanceFlags.DisableMenuAnimations | RdpPerformanceFlags.DisableThemes,
@@ -133,7 +133,7 @@ public sealed class RdpSettingsTests
         {
             ProtocolSettingField field = fields.Single(f => f.Key == key);
             Assert.AreEqual(ProtocolSettingKind.Boolean, field.Kind);
-            Assert.AreEqual("false", field.DefaultValue);
+            Assert.AreEqual(key == "audio" ? "true" : "false", field.DefaultValue);
             Assert.AreEqual(RdpSettings.ExperiencePage, field.Page);
         }
     }

@@ -68,7 +68,7 @@ internal static class RdpConnector
         {
             // A redirection that ended the previous session is followed by this one connection only: should the target
             // be unreachable, later attempts go back to the configured server, which (a broker) routes them again.
-            if (Interlocked.Exchange(ref settings.PendingRedirection, null) is { } redirection)
+            if (Interlocked.Exchange(ref settings._pendingRedirection, null) is { } redirection)
             {
                 return await RdpManagedSession.ConnectRedirectedAsync(options, redirection, linked.Token).ConfigureAwait(false);
             }
