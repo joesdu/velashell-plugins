@@ -29,7 +29,10 @@ internal sealed record RdpConnectOptions(
 }
 
 /// <summary>Raised when a virtual channel delivers data to the managed session.</summary>
-internal readonly record struct ChannelPayload(string ChannelName, byte[] Data, int TunnelType = 0);
+internal readonly record struct ChannelPayload(string ChannelName, byte[] Data, int TunnelType = 0)
+{
+    internal long? FirstAudioFragmentAt { get; init; }
+}
 
 /// <summary>
 /// Drives the full RDP connection sequence and the active-phase pump using only managed
@@ -60,7 +63,7 @@ internal sealed partial class RdpConnection : IAsyncDisposable
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> _channelWriteGates = new();
     private readonly CancellationTokenSource _sendStop = new();
     private readonly Dictionary<ushort, string> _channelsById = [];
-    private readonly Dictionary<ushort, (MemoryStream Buffer, uint Total)> _vcReassembly = [];
+    private readonly Dictionary<ushort, (MemoryStream Buffer, uint Total, long? FirstAudioFragmentAt)> _vcReassembly = [];
     /// <summary>Largest complete virtual-channel message accepted (cliprdr formats/file lists, rdpdr I/O).</summary>
     internal const uint MaxChannelMessage = 32 * 1024 * 1024;
     private const int ChannelChunkSize = 1600;
@@ -387,8 +390,12 @@ internal sealed partial class RdpConnection : IAsyncDisposable
     // ---- Active-phase pump ----
 
     /// <summary>Reads and processes one PDU. Returns false when the server disconnects.</summary>
+    // Single pump; sampled synchronously on rdpsnd delivery, never from the audio worker.
+    internal long PumpReadTicks { get; private set; }
+
     internal async Task<bool> PumpAsync(CancellationToken ct)
     {
+        long readStart = _options.AudioPlayback ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         RdpFramePdu pdu;
         try { pdu = await _transport.ReadPduAsync(ct).ConfigureAwait(false); }
         // A failing read is the network, not the protocol: reset, keep-alive timeout, a socket closed after a stalled
@@ -399,6 +406,7 @@ internal sealed partial class RdpConnection : IAsyncDisposable
             throw new RdpConnectionLostException(ex);
         }
 
+        if (readStart != 0) { PumpReadTicks += System.Diagnostics.Stopwatch.GetTimestamp() - readStart; }
         _autoDetect.Observe(pdu.Data.Length);
         if (pdu.FastPath)
         {
@@ -907,14 +915,15 @@ internal sealed partial class RdpConnection : IAsyncDisposable
                 throw new RdpProtocolException("Virtual channel PDU too large.");
             }
 
-            _vcReassembly[channelId] = (new MemoryStream((int)Math.Min(totalLength, 64 * 1024)), totalLength);
+            _vcReassembly[channelId] = (new MemoryStream((int)Math.Min(totalLength, 64 * 1024)), totalLength,
+                name == "rdpsnd" ? Environment.TickCount64 : null);
         }
         else if (!_vcReassembly.ContainsKey(channelId))
         {
             return;   // a continuation whose start never came: nothing to attach it to
         }
 
-        (MemoryStream buffer, uint total) = _vcReassembly[channelId];
+        (MemoryStream buffer, uint total, long? firstFragmentAt) = _vcReassembly[channelId];
         if (buffer.Length + chunk.Length > total)
         {
             _ = _vcReassembly.Remove(channelId);
@@ -927,7 +936,14 @@ internal sealed partial class RdpConnection : IAsyncDisposable
             _ = _vcReassembly.Remove(channelId);
             if (buffer.Length == total)
             {
-                ChannelData?.Invoke(new ChannelPayload(name, buffer.ToArray()));
+                if (ChannelData is { } deliver)
+                {
+                    // This stream is no longer reachable from the pump. Transfer its exact-sized array for sound
+                    // instead of copying a full Wave; never expose unused capacity or a shared history buffer.
+                    byte[] bytes = firstFragmentAt.HasValue && buffer.Capacity == buffer.Length
+                        ? buffer.GetBuffer() : buffer.ToArray();
+                    deliver(new ChannelPayload(name, bytes) { FirstAudioFragmentAt = firstFragmentAt });
+                }
             }
         }
     }

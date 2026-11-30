@@ -30,11 +30,30 @@ internal sealed class AudioPlayoutTiming
 
     internal void ResetDrift() => _filteredError = _integral = _fractionalFrames = RateCorrection = 0;
 
+    // Occupancy is measured BEFORE the next block is submitted. Do not speed through
+    // the last fraction of a long server block just to reach a short startup target.
+    internal double DriftTarget(double durationMilliseconds) =>
+        Math.Max(TargetMilliseconds, Math.Min(180, 0.95 * durationMilliseconds));
+
     internal double UpdateRate(double bufferedMilliseconds, double durationMilliseconds)
     {
         // Device-clock occupancy is filtered over seconds: packet jitter must not modulate pitch.
         double seconds = Math.Min(durationMilliseconds / 1000, 0.25);
-        double error = Math.Clamp(bufferedMilliseconds - TargetMilliseconds, -100, 100);
+        double target = DriftTarget(durationMilliseconds);
+        double error = Math.Clamp(bufferedMilliseconds - target, -100, 100);
+        if (bufferedMilliseconds < target / 2)
+        {
+            // A previous burst may have saturated the controller. Its positive bias must not
+            // keep draining an already thin reserve while the slow filter catches up.
+            _filteredError = Math.Min(0, _filteredError);
+            _integral = Math.Min(0, _integral);
+        }
+        else if (target > TargetMilliseconds && bufferedMilliseconds >= 0.98 * durationMilliseconds)
+        {
+            // At almost a whole block of reserve the two-block window cannot absorb further slowdown.
+            _filteredError = Math.Max(0, _filteredError);
+            _integral = Math.Max(0, _integral);
+        }
         _filteredError += (error - _filteredError) * (1 - Math.Exp(-seconds / 5));
         _integral = Math.Clamp(_integral + _filteredError * seconds * 0.000002, -0.004, 0.004);
         RateCorrection = Math.Clamp(_filteredError * 0.00005 + _integral, -0.005, 0.005);

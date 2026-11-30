@@ -13,7 +13,8 @@ public interface IRdpAudioSource
 
 public sealed partial class RdpManagedSession : IRdpAudioSource
 {
-    private Channel<(byte[] Data, long ReceivedAt)>? _audioQueue;
+    private readonly record struct AudioMessage(byte[] Data, long ReceivedAt, long? FirstFragmentAt, long ReadTicks);
+    private Channel<AudioMessage>? _audioQueue;
     private CancellationTokenSource? _audioStop;
     private Task? _audioWorker;
     private long _audioQueuedBytes;
@@ -41,7 +42,7 @@ public sealed partial class RdpManagedSession : IRdpAudioSource
 
     internal void EnableAudio(bool playback, Func<IAudioOutput>? createOutput = null)
     {
-        _audioQueue = Channel.CreateBounded<(byte[], long)>(new BoundedChannelOptions(128)
+        _audioQueue = Channel.CreateBounded<AudioMessage>(new BoundedChannelOptions(128)
         {
             SingleReader = true,
             FullMode = BoundedChannelFullMode.Wait
@@ -67,10 +68,10 @@ public sealed partial class RdpManagedSession : IRdpAudioSource
                         break;
                     }
 
-                    while (_audioQueue.Reader.TryRead(out (byte[] Data, long ReceivedAt) message))
+                    while (_audioQueue.Reader.TryRead(out AudioMessage message))
                     {
                         _ = Interlocked.Add(ref _audioQueuedBytes, -message.Data.Length);
-                        await channel.ProcessAsync(message.Data, message.ReceivedAt, _audioStop.Token).ConfigureAwait(false);
+                        await channel.ProcessAsync(message.Data, message.ReceivedAt, _audioStop.Token, message.FirstFragmentAt, message.ReadTicks).ConfigureAwait(false);
                     }
                 }
                 await channel.DrainAsync().ConfigureAwait(false);
@@ -79,7 +80,7 @@ public sealed partial class RdpManagedSession : IRdpAudioSource
             catch (Exception ex) { FailAudio(ex); }
             finally
             {
-                while (_audioQueue.Reader.TryRead(out (byte[] Data, long ReceivedAt) pending))
+                while (_audioQueue.Reader.TryRead(out AudioMessage pending))
                 {
                     _ = Interlocked.Add(ref _audioQueuedBytes, -pending.Data.Length);
                 }
@@ -87,15 +88,32 @@ public sealed partial class RdpManagedSession : IRdpAudioSource
         });
     }
 
-    internal void ReceiveAudio(byte[] data)
+    internal void ReceiveAudio(byte[] data, long? firstFragmentAt = null)
     {
         if (_audioStop?.IsCancellationRequested != false) { return; }
         long queued = Interlocked.Add(ref _audioQueuedBytes, data.Length);
-        if (data.Length > ushort.MaxValue + 4 || queued > 1024 * 1024
-            || _audioQueue?.Writer.TryWrite((data, Environment.TickCount64)) != true)
+        if (data.Length > ushort.MaxValue + 4 || queued > 1024 * 1024 || _audioQueue is null)
         {
             _ = Interlocked.Add(ref _audioQueuedBytes, -data.Length);
             FailAudio(new IOException("RDP audio queue capacity exceeded; reconnect to resume audio."));
+            return;
+        }
+
+        try
+        {
+            // The virtual-channel callback is synchronous. Blocking only when the bounded queue is
+            // full applies TCP backpressure and preserves RDPSND PDU order instead of dropping a wave.
+            var message = new AudioMessage(data, Environment.TickCount64, firstFragmentAt, Connection.PumpReadTicks);
+            if (!_audioQueue.Writer.TryWrite(message))
+            {
+                _audioQueue.Writer.WriteAsync(message, _audioStop.Token)
+                    .AsTask().GetAwaiter().GetResult();
+            }
+        }
+        catch (Exception error) when (error is OperationCanceledException or ChannelClosedException)
+        {
+            _ = Interlocked.Add(ref _audioQueuedBytes, -data.Length);
+            if (!_audioStop.IsCancellationRequested) { FailAudio(error); }
         }
     }
 

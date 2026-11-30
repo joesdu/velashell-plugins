@@ -193,7 +193,7 @@ internal sealed record RdpSettings(string Domain, int Width, int Height, int Tim
 
         // Experience toggles: each is phrased as "turn the feature on", so an unticked box (the default)
         // keeps the bandwidth-saving profile. Font smoothing is an enable bit; the rest are disable bits.
-        bool audio = Flag(AudioKey);
+        bool audio = Flag(AudioKey, true);
         RdpPerformanceFlags performance = RdpPerformanceFlags.None;
         if (!Flag(WallpaperKey)) { performance |= RdpPerformanceFlags.DisableWallpaper; }
         if (!Flag(WindowDragKey)) { performance |= RdpPerformanceFlags.DisableFullWindowDrag; }
@@ -506,14 +506,14 @@ internal sealed record RdpSettings(string Domain, int Width, int Height, int Tim
             Page = ExperiencePage
         });
         // Experience toggles live on their own page, like mstsc's "Experience" tab. All unticked by
-        // default: the responsiveness-first profile (no wallpaper, animations, themes or audio).
+        // default except audio, which plays on the local default output: the responsiveness-first profile (no wallpaper, animations, themes).
         foreach ((string key, string label) in new[]
         {
             (AudioKey, loc["ExpAudio"]), (WallpaperKey, loc["ExpWallpaper"]), (WindowDragKey, loc["ExpWindowDrag"]),
             (AnimationsKey, loc["ExpAnimations"]), (ThemesKey, loc["ExpThemes"]), (FontSmoothingKey, loc["ExpFontSmoothing"])
         })
         {
-            fields.Add(new() { Key = key, Label = label, Kind = ProtocolSettingKind.Boolean, DefaultValue = "false", Page = ExperiencePage });
+            fields.Add(new() { Key = key, Label = label, Kind = ProtocolSettingKind.Boolean, DefaultValue = key == AudioKey ? "true" : "false", Page = ExperiencePage });
         }
 
         fields.Add(new() { Key = "jumpSession", Label = loc["Jump"], Kind = ProtocolSettingKind.SshSession });

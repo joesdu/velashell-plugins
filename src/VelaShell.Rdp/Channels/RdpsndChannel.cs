@@ -9,8 +9,14 @@ internal sealed class RdpsndChannel(Func<byte[], CancellationToken, Task> send, 
     private readonly List<AudioFormat> _formats = [];
     private readonly CancellationTokenSource _stop = new();
     private readonly TaskCompletionSource<Exception> _failure = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // Owned by the serial PDU reader. Bound audio time as well as confirmation count:
+    // eight of the server's 32 KiB stereo blocks would already be 1.49 seconds.
+    private const double WindowMs = 420;
+    private const long StaleMs = 600;
+    private readonly Queue<(Task Confirmed, double Ms)> _window = new();
+    private double _windowMs, _skippedMs;
+    private int _skippedBlocks;
     private Task _confirmations = Task.CompletedTask;
-    private int _inFlight;
     private bool _disposed;
     internal Task<Exception> PlaybackFailure => _failure.Task;
     internal async Task DrainAsync()
@@ -28,6 +34,13 @@ internal sealed class RdpsndChannel(Func<byte[], CancellationToken, Task> send, 
         }
     }
     private long _playedBlocks;
+    private long? _previousReceive, _lastInputReport;
+    private double _previousDuration, _maxArrivalLate;
+    private long _maxDispatchDelay;
+    private ushort _previousStamp;
+    private int? _stampStepAtPeak;
+    private long? _assemblyAtPeak, _previousReadTicks;
+    private double? _readMsAtPeak;
     private bool _receivedWave;
     private bool _receivedNonSilentWave;
     private bool _initialized;
@@ -36,7 +49,7 @@ internal sealed class RdpsndChannel(Func<byte[], CancellationToken, Task> send, 
     private PendingWave? _pending;
     private sealed record PendingWave(ushort Timestamp, ushort Format, byte Block, int Length, byte[] Prefix);
 
-    internal async Task ProcessAsync(byte[] pdu, long receivedAt, CancellationToken ct)
+    internal async Task ProcessAsync(byte[] pdu, long receivedAt, CancellationToken ct, long? firstFragmentAt = null, long? readTicks = null)
     {
         ct.ThrowIfCancellationRequested();
         _stop.Token.ThrowIfCancellationRequested();
@@ -52,7 +65,7 @@ internal sealed class RdpsndChannel(Func<byte[], CancellationToken, Task> send, 
             Require(pdu.Length == pending.Length && pdu.Length >= 4, "Invalid Wave payload size.");
             byte[] data = (byte[])pdu.Clone();
             pending.Prefix.CopyTo(data, 0);
-            await PlayAsync(pending.Timestamp, pending.Format, pending.Block, data, receivedAt, ct).ConfigureAwait(false);
+            await PlayAsync(pending.Timestamp, pending.Format, pending.Block, data, receivedAt, firstFragmentAt, readTicks, ct).ConfigureAwait(false);
             return;
         }
 
@@ -80,7 +93,7 @@ internal sealed class RdpsndChannel(Func<byte[], CancellationToken, Task> send, 
                 _closed = true;
                 await DrainAsync().WaitAsync(ct).ConfigureAwait(false);
                 output?.Close();
-                Log($"server closed output; playedBlocks={_playedBlocks}");
+                Log($"server closed output; playedBlocks={_playedBlocks}; skippedBlocks={_skippedBlocks}; skippedMs={_skippedMs:F0}; closeAgeMs={Environment.TickCount64 - receivedAt}");
                 break;
             case 2:
                 Require(!_closed && pdu.Length == 16 && bodySize >= 12, "Invalid WaveInfo PDU.");
@@ -89,7 +102,7 @@ internal sealed class RdpsndChannel(Func<byte[], CancellationToken, Task> send, 
                 break;
             case 13:
                 Require(!_closed && _version >= 8 && bodySize >= 12, "Invalid Wave2 PDU.");
-                await PlayAsync(U16(pdu, 4), U16(pdu, 6), pdu[8], pdu.AsSpan(16).ToArray(), receivedAt, ct).ConfigureAwait(false);
+                await PlayAsync(U16(pdu, 4), U16(pdu, 6), pdu[8], pdu.AsSpan(16).ToArray(), receivedAt, firstFragmentAt, readTicks, ct).ConfigureAwait(false);
                 break;
             default:
                 throw new RdpProtocolException($"Unsupported RDPSND message 0x{pdu[0]:X2}.");
@@ -129,8 +142,15 @@ internal sealed class RdpsndChannel(Func<byte[], CancellationToken, Task> send, 
         _version = Math.Min((ushort)8, U16(pdu, 21));
         _initialized = true;
         _closed = false;
+        _window.Clear();
+        _windowMs = _skippedMs = 0;
+        _skippedBlocks = 0;
         _playedBlocks = 0;
         _receivedWave = _receivedNonSilentWave = false;
+        _previousReceive = _lastInputReport = _assemblyAtPeak = _previousReadTicks = null;
+        _readMsAtPeak = null;
+        _stampStepAtPeak = null;
+        _maxArrivalLate = _maxDispatchDelay = 0;
         Log($"formats received; serverVersion={U16(pdu, 21)}; offered={count}; accepted={formats.Count}; playback={output is not null}");
         byte[] response = new byte[20 + accepted.Sum(f => f.Length)];
         BinaryPrimitives.WriteUInt32LittleEndian(response, output is not null ? 1u : 0u);
@@ -154,7 +174,7 @@ internal sealed class RdpsndChannel(Func<byte[], CancellationToken, Task> send, 
         }
     }
 
-    private Task PlayAsync(ushort timestamp, ushort index, byte block, byte[] data, long receivedAt, CancellationToken ct)
+    private async Task PlayAsync(ushort timestamp, ushort index, byte block, byte[] data, long receivedAt, long? firstFragmentAt, long? readTicks, CancellationToken ct)
     {
         ValidateFormat(index);
         AudioFormat format = _formats[index];
@@ -169,22 +189,67 @@ internal sealed class RdpsndChannel(Func<byte[], CancellationToken, Task> send, 
             _receivedNonSilentWave = !silent;
         }
         _receivedWave = true;
-        if (Volatile.Read(ref _inFlight) >= 128)
-        {
-            throw new IOException("RDP audio confirmation queue capacity exceeded.");
-        }
-
+        double duration = data.Length * 1000.0 / format.BlockAlign / format.SampleRate;
         var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, _stop.Token);
-        Task playback;
-        try { playback = output!.PlayAsync(format, data, lifetime.Token); }
-        catch { lifetime.Dispose(); throw; }
-        _ = Interlocked.Increment(ref _inFlight);
-        _confirmations = ConfirmAsync(_confirmations, playback, timestamp, block, receivedAt, lifetime);
-        return Task.CompletedTask;
+        try
+        {
+            while (_window.TryPeek(out (Task Confirmed, double Ms) oldest))
+            {
+                if (!oldest.Confirmed.IsCompleted)
+                {
+                    if (_window.Count < 8 && _windowMs + duration <= Math.Max(WindowMs, 2 * duration)) { break; }
+                    await Task.WhenAny(oldest.Confirmed, PlaybackFailure).WaitAsync(lifetime.Token).ConfigureAwait(false);
+                    if (PlaybackFailure.IsCompletedSuccessfully) { throw new IOException("RDP audio playback failed.", PlaybackFailure.Result); }
+                }
+                _ = _window.Dequeue();
+                _windowMs = _window.Count == 0 ? 0 : _windowMs - oldest.Ms;
+            }
+            lifetime.Token.ThrowIfCancellationRequested();
+            long now = Environment.TickCount64;
+            bool stale = now - receivedAt > Math.Max(StaleMs, 2 * duration);
+            if (stale) { _skippedBlocks++; _skippedMs += duration; }
+            if (log is not null)
+            {
+                if (_previousReceive is long previous)
+                {
+                    double late = receivedAt - previous - _previousDuration;
+                    if (late > _maxArrivalLate)
+                    {
+                        _maxArrivalLate = late;
+                        _assemblyAtPeak = receivedAt - firstFragmentAt;
+                        _readMsAtPeak = (readTicks - _previousReadTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                        _stampStepAtPeak = unchecked((ushort)(timestamp - _previousStamp));
+                    }
+                }
+                _previousStamp = timestamp;
+                _previousReceive = receivedAt;
+                _previousReadTicks = readTicks;
+                _previousDuration = duration;
+                _maxDispatchDelay = Math.Max(_maxDispatchDelay, now - receivedAt);
+                if (_lastInputReport is null || now - _lastInputReport >= 5000)
+                {
+                    Log($"input; maxArrivalLateMs={_maxArrivalLate:F0}; serverStampStepAtPeakMs={_stampStepAtPeak}; fragmentSpanAtPeakMs={_assemblyAtPeak}; pumpReadAtPeakMs={_readMsAtPeak:F0}; maxDispatchMs={_maxDispatchDelay}; blockMs={_previousDuration:F1}; skippedBlocks={_skippedBlocks}; skippedMs={_skippedMs:F0}; at={DateTimeOffset.Now:HH:mm:ss.fff}");
+                    _lastInputReport = now;
+                    _assemblyAtPeak = null;
+                    _readMsAtPeak = null;
+                    _stampStepAtPeak = null;
+                    _maxArrivalLate = _maxDispatchDelay = 0;
+                }
+            }
+            Task playback = stale ? Task.CompletedTask : output!.PlayAsync(format, data, lifetime.Token);
+            _confirmations = ConfirmAsync(_confirmations, playback, timestamp, block, receivedAt, lifetime, !stale);
+            _window.Enqueue((_confirmations, stale ? 0 : duration));
+            if (!stale) { _windowMs += duration; }
+        }
+        catch
+        {
+            lifetime.Dispose();
+            throw;
+        }
     }
 
     private async Task ConfirmAsync(Task previous, Task playback, ushort timestamp, byte block,
-        long receivedAt, CancellationTokenSource lifetime)
+        long receivedAt, CancellationTokenSource lifetime, bool played)
     {
         try
         {
@@ -201,7 +266,7 @@ internal sealed class RdpsndChannel(Func<byte[], CancellationToken, Task> send, 
             BinaryPrimitives.WriteUInt16LittleEndian(confirm, unchecked((ushort)(timestamp + Environment.TickCount64 - receivedAt)));
             confirm[2] = block;
             await send(Packet(5, confirm), lifetime.Token).ConfigureAwait(false);
-            if (Interlocked.Increment(ref _playedBlocks) == 1) { Log("first playback completed and confirmed"); }
+            if (played && Interlocked.Increment(ref _playedBlocks) == 1) { Log("first playback completed and confirmed"); }
         }
         catch (Exception error)
         {
@@ -212,7 +277,6 @@ internal sealed class RdpsndChannel(Func<byte[], CancellationToken, Task> send, 
         }
         finally
         {
-            _ = Interlocked.Decrement(ref _inFlight);
             lifetime.Dispose();
         }
     }

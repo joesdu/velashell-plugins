@@ -29,6 +29,16 @@ names, "Windows does not send audio formats unless the companion RDPDR channel i
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void DeviceOnlySoundChannelDoesNotRequestPlaybackPriority(bool playback)
+    {
+        var options = new RdpClientOptions { Host = "localhost", AudioPlayback = playback, Drives = [new DriveMapping("work", Path.GetTempPath())] };
+        ChannelDef sound = RdpManagedSession.BuildChannels(options).Single(c => c.Name == "rdpsnd");
+        Assert.AreEqual(playback, (sound.Options & 0x08000000) != 0);
+    }
+
+    [TestMethod]
     public async Task NegotiationFiltersFormatsAndUsesClientIndicesAndTrainingEcho()
     {
         var output = new RecordingOutput();
@@ -100,6 +110,36 @@ names, "Windows does not send audio formats unless the companion RDPDR channel i
         first.SetResult();
         await channel.DrainAsync().WaitAsync(TimeSpan.FromSeconds(2));
         Assert.AreSequenceEqual(new byte[] { 255, 0 }, [.. sent.Where(static pdu => pdu[0] == 5).Select(static pdu => pdu[6])]);
+    }
+
+    [TestMethod]
+    public async Task BurstOfLongWavesBoundsPlayoutSkipsStaleDataAndConfirmsInOrder()
+    {
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var output = new RecordingOutput { Completions = new Queue<Task>([first.Task, second.Task, Task.CompletedTask]) };
+        var sent = new List<byte[]>();
+        using RdpsndChannel channel = Make(output, sent);
+        await Process(channel, Formats(8, Format()));
+        Task Wave(byte block, long ageMs)
+        {
+            byte[] wave = Wave2(0, new byte[32768]);
+            wave[8] = block;
+            return channel.ProcessAsync(wave, Environment.TickCount64 - ageMs, default);
+        }
+        await Wave(254, 0);
+        await Wave(255, 0);
+        Task backlogged = Wave(0, 3500);
+        Assert.IsFalse(backlogged.IsCompleted);
+        first.SetResult();
+        await backlogged.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.HasCount(2, output.Samples);
+        Assert.AreSequenceEqual(new byte[] { 254 }, [.. sent.Where(p => p[0] == 5).Select(p => p[6])]);
+        second.SetResult();
+        await Wave(1, 0);
+        await channel.DrainAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.HasCount(3, output.Samples);
+        Assert.AreSequenceEqual(new byte[] { 254, 255, 0, 1 }, [.. sent.Where(p => p[0] == 5).Select(p => p[6])]);
     }
 
     [TestMethod]

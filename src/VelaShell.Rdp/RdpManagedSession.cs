@@ -396,7 +396,8 @@ public sealed partial class RdpManagedSession : IRdpSession, IRdpPointerSource, 
         // Windows device redirection also needs the sound channel registered, even without playback.
         if (options.AudioPlayback || options.SmartCardRedirection || options.Drives.Count > 0 || options.Ports.Count > 0 || options.Printers.Count > 0)
         {
-            channels.Add(new ChannelDef("rdpsnd", 0xC0000000)); // INITIALIZED|ENCRYPT_RDP
+            // MS-RDPBCGR CHANNEL_OPTION_PRI_HIGH: request timely delivery under channel contention.
+            channels.Add(new ChannelDef("rdpsnd", options.AudioPlayback ? 0xC8000000u : 0xC0000000u));
         }
 
         if (graphicsReady || ((options.DynamicResolution || options.MonitorLayout is not null) && options.RemoteApp is null)
@@ -620,7 +621,7 @@ public sealed partial class RdpManagedSession : IRdpSession, IRdpPointerSource, 
         }
         else if (payload.ChannelName == "rdpsnd")
         {
-            ReceiveAudio(payload.Data);
+            ReceiveAudio(payload.Data, payload.FirstAudioFragmentAt);
         }
         else if (payload.ChannelName == "rdpdr")
         {
