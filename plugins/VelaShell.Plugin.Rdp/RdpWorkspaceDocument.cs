@@ -168,7 +168,7 @@ internal sealed class RdpWorkspaceDocument : IWorkspaceDocument
             string target = redirection.TargetFqdn ?? redirection.TargetNetAddress ?? _request?.Host ?? "";
             _context.Log.Info($"RDP {_request?.Host}:{_request?.Port}: the server redirected the session to {target}; following it.");
             _settings.AutoReconnectCookie = null;
-            _settings.PendingRedirection = redirection;
+            _settings._pendingRedirection = redirection;
             StartAutoReconnect(session, immediate: true, loc => loc.Format("Redirecting", target));
             return;
         }

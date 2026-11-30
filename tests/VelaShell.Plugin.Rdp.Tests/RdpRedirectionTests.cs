@@ -175,7 +175,7 @@ public sealed class RdpRedirectionTests
             lock (sessions)
             {
                 sessions.Add(session);
-                pending.Add(Interlocked.Exchange(ref settings.PendingRedirection, null));
+                pending.Add(Interlocked.Exchange(ref settings._pendingRedirection, null));
             }
             return Task.FromResult<IRdpSession>(session);
         });
