@@ -44,6 +44,8 @@ internal sealed partial class RdpDesktopControl : Control, IAsyncDisposable
     private Window? _window;
     private TopLevel? _topLevel;
     private bool _attached;
+    // The RDP surface owns key delivery while focused; the local IME must be disabled for that control.
+    private bool _imeAttached = true;
 
     internal Func<Task>? PublishClipboard { get; set; }
     internal Action? OperationFailed { get; set; }
@@ -80,6 +82,7 @@ internal sealed partial class RdpDesktopControl : Control, IAsyncDisposable
         ClipToBounds = true;
         _ime = new(this);
         TextInputMethodClientRequested += (_, e) => e.Client = _ime;
+        SetImeAttached(false);
         // Coalesce window/tab resizes: ask the server for a matching desktop only after the drag settles.
         _resizeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
         _resizeTimer.Tick += (_, _) => { _resizeTimer.Stop(); MatchRemoteToViewport(); };
@@ -428,6 +431,7 @@ internal sealed partial class RdpDesktopControl : Control, IAsyncDisposable
     protected override void OnGotFocus(FocusChangedEventArgs e)
     {
         base.OnGotFocus(e);
+        SetImeAttached(false);
         SetRemoteAppFocus(true);
         UpdateKeyboardHook();
         if (PublishClipboard is { } publish)
@@ -437,6 +441,7 @@ internal sealed partial class RdpDesktopControl : Control, IAsyncDisposable
     }
     protected override void OnLostFocus(FocusChangedEventArgs e)
     {
+        SetImeAttached(true);
         ReleaseInput();
         SetRemoteAppFocus(false);
         UpdateKeyboardHook();
@@ -509,13 +514,18 @@ internal sealed partial class RdpDesktopControl : Control, IAsyncDisposable
     }
     private void OnWindowDeactivated(object? sender, EventArgs e)
     {
+        SetImeAttached(true);
         ReleaseInput();
         SetRemoteAppFocus(false);
         UpdateKeyboardHook();
     }
     private void OnWindowActivated(object? sender, EventArgs e)
     {
-        if (IsFocused) { SetRemoteAppFocus(true); }
+        SetImeAttached(!IsFocused);
+        if (IsFocused)
+        {
+            SetRemoteAppFocus(true);
+        }
         UpdateKeyboardHook();
         // Returning from another application can retain keyboard focus on this desktop.
         if (IsFocused && IsEffectivelyVisible && IsEffectivelyEnabled && PublishClipboard is { } publish)
@@ -525,6 +535,7 @@ internal sealed partial class RdpDesktopControl : Control, IAsyncDisposable
     }
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        SetImeAttached(false);
         SetRemoteAppFocus(false);
         _window?.Activated -= OnWindowActivated;
         _window?.Deactivated -= OnWindowDeactivated;
@@ -765,10 +776,18 @@ internal sealed partial class RdpDesktopControl : Control, IAsyncDisposable
         _pointer = null;
         pointer?.Capture(null);
     }
+    private void SetImeAttached(bool attached)
+    {
+        if (_imeAttached == attached || _disposed != 0) { return; }
+        _imeAttached = attached;
+        InputMethod.SetIsInputMethodEnabled(this, attached);
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (_disposed != 0) { await _inputPump; return; }
 
+        SetImeAttached(false);
         RemoveKeyboardHook();   // releases captured keys while the input queue still accepts them
         _window?.Activated -= OnWindowActivated;
         _window?.Deactivated -= OnWindowDeactivated;

@@ -53,6 +53,7 @@ internal static class RdpConnector
             DriveRedirectionLog = driveLog,
             GraphicsLog = driveLog,
             EnableGraphicsPipeline = settings.EnableGraphicsPipeline,
+            EnableAvc = settings.EnableAvc,
             Security = settings.Security,
             Performance = settings.Performance,
             AudioPlayback = settings.Audio

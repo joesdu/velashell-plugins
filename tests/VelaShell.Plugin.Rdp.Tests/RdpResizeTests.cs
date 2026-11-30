@@ -39,7 +39,7 @@ public sealed class RdpResizeTests
         await dvc.ProcessAsync([0x50, 0x00, 0x03, 0x00]);          // capabilities request, version 3
         await dvc.ProcessAsync(CreateRequest(3, DisplayControl));  // create the display-control channel (id 3)
         await dvc.ProcessAsync(DisplayCapsData(3, maxMonitors: 1)); // its capabilities (no reply owed yet)
-        await dvc.RequestResizeAsync(1367, 769, 150);              // odd width → 1366; the height stays odd; 150% scale
+        await dvc.RequestResizeAsync(1367, 769, 150);              // odd width → 1366; 150% is quantized to the supported 140% bucket
 
         Assert.HasCount(3, sent); // caps response, create response, monitor layout
 
@@ -68,8 +68,21 @@ public sealed class RdpResizeTests
         Assert.AreEqual(0u, layout.U32LE());                      // PhysicalWidth (unknown)
         Assert.AreEqual(0u, layout.U32LE());                      // PhysicalHeight
         Assert.AreEqual(0u, layout.U32LE());                      // Orientation
-        Assert.AreEqual(150u, layout.U32LE());                    // DesktopScaleFactor
+        Assert.AreEqual(140u, layout.U32LE());                    // DesktopScaleFactor: Windows-supported bucket
         Assert.AreEqual(140u, layout.U32LE());                    // DeviceScaleFactor: nearest of 100/140/180
+    }
+
+    [TestMethod]
+    public async Task CancelledResizeDoesNotSendARequest()
+    {
+        var sent = new List<byte[]>();
+        var dvc = new DrdynvcChannel((pdu, _) => { sent.Add(pdu); return Task.CompletedTask; }, CancellationToken.None);
+        await dvc.ProcessAsync(CreateRequest(3, DisplayControl));
+        await dvc.ProcessAsync(DisplayCapsData(3, maxMonitors: 1));
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => dvc.RequestResizeAsync(1280, 720, 140, cancelled.Token));
+        Assert.HasCount(1, sent); // only the CREATE response
     }
 
     [TestMethod]
@@ -122,7 +135,7 @@ public sealed class RdpResizeTests
         Assert.AreEqual(600u, reader.U32LE());
         Assert.AreEqual(340u, reader.U32LE());
         Assert.AreEqual(0u, reader.U32LE());
-        Assert.AreEqual(125u, reader.U32LE());
+        Assert.AreEqual(140u, reader.U32LE());
         Assert.AreEqual(140u, reader.U32LE());
 
         Assert.AreEqual(0u, reader.U32LE());
@@ -133,7 +146,7 @@ public sealed class RdpResizeTests
         Assert.AreEqual(700u, reader.U32LE());
         Assert.AreEqual(390u, reader.U32LE());
         Assert.AreEqual(90u, reader.U32LE());
-        Assert.AreEqual(125u, reader.U32LE());
+        Assert.AreEqual(140u, reader.U32LE());
         Assert.AreEqual(140u, reader.U32LE());
     }
 
@@ -170,7 +183,7 @@ public sealed class RdpResizeTests
         Assert.AreEqual(1600u, reader.U32LE());
         Assert.AreEqual(900u, reader.U32LE());
         reader.Skip(12);
-        Assert.AreEqual(150u, reader.U32LE());
+        Assert.AreEqual(140u, reader.U32LE());
     }
 
     [TestMethod]

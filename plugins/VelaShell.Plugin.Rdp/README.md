@@ -124,8 +124,8 @@ arguments.
 
 - Desktop resolution follows the workspace tab: on connect and whenever the window resizes (or
   moves to a monitor with another DPI), the plugin asks the server over the display-control channel
-  (MS-RDPEDISP) to match the viewport in device pixels, with the local display scale (150% → remote
-  UI at 150%, deviceScaleFactor bucketed to 100/140/180) also sent in CS_CORE. A desktop within a
+  (MS-RDPEDISP) to match the viewport in device pixels, with the local display scale (150% is
+  quantized to the Windows-supported 140% wire bucket; only 100/140/180 are sent) also sent in CS_CORE. A desktop within a
   few device pixels of the view is drawn exactly 1:1 on the pixel grid with no filtering; only a real
   mismatch (a server that cannot follow the window) is scaled to fit with a high-quality filter. Only
   the width is forced even (MS-RDPEDISP). A new session connects at the last view's size and scale

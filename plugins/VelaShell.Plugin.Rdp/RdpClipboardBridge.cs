@@ -68,6 +68,10 @@ internal sealed class RdpClipboardBridge : IAsyncDisposable
     private readonly ConcurrentDictionary<uint, LocalVersion> _localVersions = new();
     private string? _lastRemoteFingerprint;
     private string? _lastPublishedFingerprint;
+    private static readonly DataFormat<byte[]> HtmlFormat = DataFormat.CreateBytesPlatformFormat(
+        OperatingSystem.IsWindows() ? "HTML Format" : OperatingSystem.IsMacOS() ? "public.html" : "text/html");
+    private static readonly DataFormat<byte[]> RtfFormat = DataFormat.CreateBytesPlatformFormat(
+        OperatingSystem.IsWindows() ? "Rich Text Format" : "text/rtf");
 
     internal RdpClipboardBridge(IRdpClipboardTransport transport, IPluginContext context, Control owner, bool enabled,
         Func<IRdpVirtualFileClipboard?>? virtualClipboardFactory = null, TimeSpan? fileResponseTimeout = null, TimeSpan? fileRetryDelay = null,
@@ -285,6 +289,14 @@ internal sealed class RdpClipboardBridge : IAsyncDisposable
                 {
                     data[RdpClipboardCodec.UnicodeText] = RdpClipboardCodec.EncodeText(text);
                 }
+                if (await clipboard.TryGetValueAsync(HtmlFormat) is byte[] html)
+                {
+                    data[RdpClipboardCodec.Html] = RdpClipboardCodec.EncodeRichTextBytes(html);
+                }
+                if (await clipboard.TryGetValueAsync(RtfFormat) is byte[] rtf)
+                {
+                    data[RdpClipboardCodec.Rtf] = RdpClipboardCodec.EncodeRichTextBytes(rtf);
+                }
 
                 using Bitmap? bitmap = await clipboard.TryGetBitmapAsync();
                 if (bitmap is not null)
@@ -481,6 +493,10 @@ internal sealed class RdpClipboardBridge : IAsyncDisposable
                 ? RdpClipboardCodec.Dib : formats.ContainsKey(RdpClipboardCodec.DibV5) ? RdpClipboardCodec.DibV5 : 0;
             string? text = null;
             byte[]? image = null;
+            byte[]? html = formats.ContainsKey(RdpClipboardCodec.Html)
+                ? await RequestFormatAsync(RdpClipboardCodec.Html, ct) : null;
+            byte[]? rtf = formats.ContainsKey(RdpClipboardCodec.Rtf)
+                ? await RequestFormatAsync(RdpClipboardCodec.Rtf, ct) : null;
             if (formats.ContainsKey(RdpClipboardCodec.UnicodeText))
             {
                 text = RdpClipboardCodec.DecodeText(await RequestFormatAsync(RdpClipboardCodec.UnicodeText, ct).ConfigureAwait(false));
@@ -493,7 +509,7 @@ internal sealed class RdpClipboardBridge : IAsyncDisposable
             }
 
             CheckReceive(generation, ct);
-            if (text is null && image is null)
+            if (text is null && image is null && html is null && rtf is null)
             {
                 return;
             }
@@ -528,6 +544,14 @@ internal sealed class RdpClipboardBridge : IAsyncDisposable
                     {
                         item.SetText(text);
                         data[RdpClipboardCodec.UnicodeText] = RdpClipboardCodec.EncodeText(text);
+                    }
+                    if (html is not null)
+                    {
+                        item.Set(HtmlFormat, () => RdpClipboardCodec.EncodeRichTextBytes(html!));
+                    }
+                    if (rtf is not null)
+                    {
+                        item.Set(RtfFormat, () => RdpClipboardCodec.EncodeRichTextBytes(rtf!));
                     }
                     if (image is not null)
                     {
@@ -1064,6 +1088,8 @@ internal sealed class RdpClipboardBridge : IAsyncDisposable
     private static string FormatName(uint id) => id switch
     {
         RdpClipboardCodec.Png => "PNG",
+        RdpClipboardCodec.Html => "HTML Format",
+        RdpClipboardCodec.Rtf => "Rich Text Format",
         RdpClipboardCodec.FileGroup => "FileGroupDescriptorW",
         _ => ""
     };
@@ -1097,6 +1123,14 @@ internal sealed class RdpClipboardBridge : IAsyncDisposable
         if (text is not null)
         {
             data[RdpClipboardCodec.UnicodeText] = RdpClipboardCodec.EncodeText(text);
+        }
+        if (await clipboard.TryGetValueAsync(HtmlFormat) is byte[] html)
+        {
+            data[RdpClipboardCodec.Html] = RdpClipboardCodec.EncodeRichTextBytes(html);
+        }
+        if (await clipboard.TryGetValueAsync(RtfFormat) is byte[] rtf)
+        {
+            data[RdpClipboardCodec.Rtf] = RdpClipboardCodec.EncodeRichTextBytes(rtf);
         }
 
         using Bitmap? bitmap = await clipboard.TryGetBitmapAsync();

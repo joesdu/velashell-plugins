@@ -338,6 +338,18 @@ public sealed class RdpHardeningTests
     }
 
     [TestMethod]
+    public void CopyToRefreshesPreviousPresentedRegionWhenUpdateDoesNotCoverIt()
+    {
+        var fb = new Framebuffer(16, 16);
+        byte[] target = new byte[16 * 16 * 4];
+        _ = fb.CopyTo(target, 64, full: false);
+        fb.Blit(2, 3, 4, 4, new byte[4 * 4 * 4]);
+        Assert.AreEqual(new RdpFrameRegion(2, 3, 4, 4), fb.CopyTo(target, 64, full: false));
+        fb.Blit(4, 5, 1, 1, new byte[4]);
+        Assert.AreEqual(new RdpFrameRegion(2, 3, 4, 4), fb.CopyTo(target, 64, full: false));
+    }
+
+    [TestMethod]
     public void CopyToMovesOnlyWhatChanged()
     {
         var fb = new Framebuffer(16, 16);

@@ -28,6 +28,18 @@ public sealed class RdpClipboardTests
     }
 
     [TestMethod]
+    public void RichTextRoundTripsAndRejectsUnsafePayloads()
+    {
+        const string html = "<p>中文🙂</p>";
+        byte[] encoded = RdpClipboardCodec.EncodeRichText(html);
+        Assert.AreEqual(html, RdpClipboardCodec.DecodeRichText(encoded));
+        _ = Assert.Throws<InvalidDataException>(() => RdpClipboardCodec.EncodeRichText("<p>bad\0text</p>"));
+        _ = Assert.Throws<InvalidDataException>(() => RdpClipboardCodec.DecodeRichText([0xC3, 0x28]));
+        Assert.AreSequenceEqual(new byte[] { 0xFF, 0x00, 0x01 }, RdpClipboardCodec.EncodeRichTextBytes([0xFF, 0x00, 0x01]));
+        _ = Assert.Throws<InvalidDataException>(() => RdpClipboardCodec.DecodeRichText(new byte[RdpClipboardCodec.MaxPayload + 1]));
+    }
+
+    [TestMethod]
     public void FileDescriptorsRoundTripDirectoriesAnd64BitLengths()
     {
         RdpClipboardFile[] files = [new("目录", true, 0), new("目录\\文件.txt", false, 0x100000005)];

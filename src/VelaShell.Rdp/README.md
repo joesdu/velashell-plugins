@@ -80,7 +80,7 @@ await using var session = await RdpManagedSession.ConnectAsync(new RdpClientOpti
         new(1920, 0, 1920, 1080)
     ]),
     ColorDepth = 32,            // 15, 16, 24 or 32
-    DesktopScaleFactor = 150,   // the local display scale, so remote text is not tiny on a high-DPI screen
+    DesktopScaleFactor = 150,   // local scale; wire value is quantized to Windows' supported 140% bucket
     Clipboard = true,
     AudioPlayback = true,       // default output device; optional, disabled by default
     EnableGraphicsPipeline = true, // default; false forces classic bitmap/GDI

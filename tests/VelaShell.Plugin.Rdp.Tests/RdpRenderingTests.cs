@@ -45,8 +45,8 @@ public sealed class RdpRenderingTests
         byte[] plain = GccData.BuildClientData(1920, 1080, 32, 1, "VelaShell", 0x409, []);
         byte[] scaled = GccData.BuildClientData(1920, 1080, 32, 1, "VelaShell", 0x409, [], scaleFactor: 150);
         Assert.AreEqual(18, scaled.Length - plain.Length, "physical w/h, orientation, desktop and device scale");
-        // The tail sits at the end of CS_CORE: desktopScaleFactor 150, deviceScaleFactor 140 (the nearest allowed bucket).
-        int at = IndexOf(scaled, [0x96, 0, 0, 0, 0x8C, 0, 0, 0]);
+        // The tail sits at the end of CS_CORE: both scale factors are quantized to the 140% bucket.
+        int at = IndexOf(scaled, [0x8C, 0, 0, 0, 0x8C, 0, 0, 0]);
         Assert.IsGreaterThan(0, at);
     }
 
