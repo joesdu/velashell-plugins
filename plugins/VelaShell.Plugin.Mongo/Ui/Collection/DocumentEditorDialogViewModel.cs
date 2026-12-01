@@ -51,6 +51,7 @@ internal sealed class DocumentEditorDialogViewModel : DialogViewModel
     private bool _applyingJson;
     private bool _regeneratingJson;
     private DispatcherTimer? _jsonTimer;
+    private DispatcherTimer? _recomputeTimer;
     private string? _jsonError;
     private int _modified;
     private int _added;
@@ -69,7 +70,13 @@ internal sealed class DocumentEditorDialogViewModel : DialogViewModel
     /// <param name="collection">所属集合。</param>
     /// <param name="document">要编辑的文档;<see langword="null" /> = 新建。</param>
     /// <param name="saved">保存成功后回调(参数是写进去的那份文档;删除为 null)—— 集合工作台据此刷新。</param>
-    public DocumentEditorDialogViewModel(IMongoWorkspace workspace, CollectionInfo collection, BsonDocument? document, Func<BsonDocument?, Task>? saved)
+    /// <param name="initial">
+    /// 打开时表单里的内容;<see langword="null" /> = 与 <paramref name="document" /> 相同。网格里带着暂存修改的文档
+    /// 从这里传「原像 + 暂存」,<paramref name="document" /> 仍是服务器原像 —— 要发的 <c>$set</c> 因此含着暂存的修改,
+    /// 乐观并发的筛选也用服务器上的 <c>updatedAt</c>,而不是暂存里改过的那个。
+    /// </param>
+    public DocumentEditorDialogViewModel(IMongoWorkspace workspace, CollectionInfo collection, BsonDocument? document, Func<BsonDocument?, Task>? saved,
+        BsonDocument? initial = null)
         : base(workspace)
     {
         Collection = collection;
@@ -90,12 +97,14 @@ internal sealed class DocumentEditorDialogViewModel : DialogViewModel
         CopyCommand = new AsyncCommand(CopyAsync);
         ToggleSearchCommand = new RelayCommand(() => IsSearching = !IsSearching);
 
-        BsonDocument initial = Original?.DeepClone().AsBsonDocument ?? new BsonDocument("_id", ObjectId.GenerateNewId());
+        BsonDocument start = Original is not null && initial is not null
+            ? initial.DeepClone().AsBsonDocument
+            : Original?.DeepClone().AsBsonDocument ?? new BsonDocument("_id", ObjectId.GenerateNewId());
         if (template)
         {
-            _ = initial.AddRange(document!.DeepClone().AsBsonDocument);
+            _ = start.AddRange(document!.DeepClone().AsBsonDocument);
         }
-        LoadRows(initial, keepExpansion: false);
+        LoadRows(start, keepExpansion: false);
         _dirty = false;
         Workspace.Guard.Changed += OnGuardChanged;
         RecomputeNow();
@@ -835,16 +844,24 @@ internal sealed class DocumentEditorDialogViewModel : DialogViewModel
 
     // ── 重算 ────────────────────────────────────────────────────────────────
 
-    /// <summary>空闲时重算一次(一阵连续输入合并成一次)。</summary>
+    /// <summary>重算的防抖间隔:连着敲字时只在停手之后算一次(预览、命令、校验每次都要把整份文档过一遍)。</summary>
+    internal static readonly TimeSpan RecomputeDelay = TimeSpan.FromMilliseconds(120);
+
+    /// <summary>停手之后重算一次(一阵连续输入合并成一次)。</summary>
     private void ScheduleRecompute()
     {
-        if (_recomputePending)
-        {
-            return;
-        }
         _recomputePending = true;
-        Dispatcher.UIThread.Post(RecomputeNow, DispatcherPriority.Background);
+        if (_recomputeTimer is null)
+        {
+            _recomputeTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = RecomputeDelay };
+            _recomputeTimer.Tick += (_, _) => RecomputeNow();
+        }
+        _recomputeTimer.Stop();
+        _recomputeTimer.Start();
     }
+
+    /// <summary>有一次重算在等防抖(测试用;要立刻看结果就直接调 <see cref="RecomputeNow" />)。</summary>
+    internal bool IsRecomputePending => _recomputePending;
 
     /// <summary>
     /// 重算:拼出当前文档 → 校验 → 逐行定状态 → 计数 → 预览、命令、对比、JSON。
@@ -853,6 +870,7 @@ internal sealed class DocumentEditorDialogViewModel : DialogViewModel
     internal void RecomputeNow()
     {
         _recomputePending = false;
+        _recomputeTimer?.Stop();
         if (_closed)
         {
             return;
@@ -866,7 +884,9 @@ internal sealed class DocumentEditorDialogViewModel : DialogViewModel
         EvaluateGroup(_roots, Original, parentIsArray: false, ancestorNew: false, context);
         if (Original is not null)
         {
-            context.Removed += Original.Names.Count(n => _roots.All(r => r.Name != n));
+            // 顶层被删掉的字段:原文档有、表单里没有。集合查一次,不是每个原字段都把全部行扫一遍。
+            HashSet<string> present = [with(StringComparer.Ordinal), .. _roots.Select(static r => r.Name)];
+            context.Removed += Original.Names.Count(n => !present.Contains(n));
         }
 
         // 文档级的问题:JSON 语法、_id 被删、落不到任何一行上的违规。
@@ -1804,6 +1824,7 @@ internal sealed class DocumentEditorDialogViewModel : DialogViewModel
     {
         _closed = true;
         _jsonTimer?.Stop();
+        _recomputeTimer?.Stop();
         Workspace.Guard.Changed -= OnGuardChanged;
         base.OnClosed();
     }

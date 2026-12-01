@@ -45,9 +45,15 @@ public readonly record struct MountLine(string Icon, string Text, string Mode, b
 public sealed class ContainerDetailViewModel : ObservableObject, IAsyncDisposable
 {
     private readonly DockerPanelViewModel _shell;
+    // 抽屉自己的生命周期:关抽屉(DisposeAsync)时取消。抽屉里发出去的每个请求都挂在它上面 ——
+    // 早先挂的是整个面板的生命周期,抽屉关了、加载却还在跑,回来之后又起了一条没人收的 stats 流。
+    private readonly CancellationTokenSource _life;
+    private readonly CancellationToken _lifeToken;
     private CancellationTokenSource? _statsCts;
     private ContainerRow _row;
     private ContainerInspect? _inspect;
+    private Task? _loadTask;
+    private bool _disposed;
 
     /// <summary>建抽屉。</summary>
     public ContainerDetailViewModel(DockerPanelViewModel shell, ContainersPageViewModel page, ContainerRow row)
@@ -55,12 +61,14 @@ public sealed class ContainerDetailViewModel : ObservableObject, IAsyncDisposabl
         _shell = shell;
         Owner = page;
         _row = row;
-        Logs = new(shell, row.Id, () => _inspect?.Config is not null && IsTty);
+        _life = CancellationTokenSource.CreateLinkedTokenSource(shell.Lifetime);
+        _lifeToken = _life.Token;
+        Logs = new(shell, row.Id, () => IsTty);
         Files = new(shell, row.Id, row.Name);
         Terminal = new(shell, row.Id, row.Name);
 
         SetTabCommand = new RelayCommand(p => p is DetailTab tab ? SetTabAsync(tab) : Task.CompletedTask);
-        RefreshProcessesCommand = new RelayCommand(_ => RefreshProcessesAsync(_shell.Lifetime));
+        RefreshProcessesCommand = new RelayCommand(_ => RefreshProcessesAsync(_lifeToken));
         CloseCommand = new RelayCommand(_ => page.CloseDetailCommand.Execute(null));
         CommitCommand = new RelayCommand(_ => CommitAsync());
         ToggleRawCommand = new RelayCommand(_ => ShowRaw = !ShowRaw);
@@ -106,8 +114,12 @@ public sealed class ContainerDetailViewModel : ObservableObject, IAsyncDisposabl
     /// <summary>暂停按钮的文字(暂停 / 恢复)。</summary>
     public string PauseLabel => IsPaused ? "恢复" : "暂停";
 
-    /// <summary>容器有没有分配 TTY —— 决定日志与 exec 的解帧方式。</summary>
-    public bool IsTty { get => _inspect?.Config is not null && _row.Summary.State == "running" && field; private set; }
+    /// <summary>
+    /// 容器有没有分配 TTY —— 决定日志的解帧方式。取自 inspect 的 <c>Config.Tty</c>:
+    /// 那是**创建时**定下的,跟容器现在跑没跑无关。早先这里还要求"在跑",
+    /// 于是已停止的 TTY 容器的日志被当成多路复用帧去解,读出来是一串乱码。
+    /// </summary>
+    public bool IsTty => _inspect?.Config?.Tty == true;
 
     /// <summary>当前页签。</summary>
     public DetailTab Tab
@@ -401,19 +413,50 @@ public sealed class ContainerDetailViewModel : ObservableObject, IAsyncDisposabl
     public RelayCommand RestartPolicyCommand { get; }
 
     /// <summary>加载详情。</summary>
-    public async Task LoadAsync(CancellationToken cancellationToken)
+    public Task LoadAsync(CancellationToken cancellationToken)
     {
-        if (_shell.Client is not { } client)
+        Task load = LoadCoreAsync(cancellationToken);
+        _loadTask = load;
+        return load;
+    }
+
+    private async Task LoadCoreAsync(CancellationToken cancellationToken)
+    {
+        if (_disposed || _shell.Client is not { } client)
         {
             return;
         }
-        _inspect = await client.InspectContainerAsync(ContainerId, cancellationToken).ConfigureAwait(true);
-        RawInspect = await client.InspectContainerRawAsync(ContainerId, cancellationToken).ConfigureAwait(true);
-        IsTty = RawInspect.Contains("\"Tty\": true", StringComparison.Ordinal);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifeToken);
+        // 原文只取一次,结构化的那份从原文解出来 —— 早先是两次请求拿同一份 JSON。
+        string raw = await client.InspectContainerRawAsync(ContainerId, linked.Token).ConfigureAwait(true);
+        if (_disposed)
+        {
+            return;
+        }
+        _inspect = DockerJson.TryDeserialize<ContainerInspect>(raw)
+                   ?? throw new InvalidDataException("daemon 返回的 inspect 不是可解析的 JSON。");
+        RawInspect = raw;
         BuildOverview();
         if (IsRunning)
         {
             StartStatsStream();
+        }
+    }
+
+    /// <summary>等第一次加载落地(TTY 等信息要靠它);加载失败不在这里报,那是打开抽屉那一步的事。</summary>
+    private async Task AwaitLoadAsync()
+    {
+        if (_loadTask is not { IsCompleted: false } load)
+        {
+            return;
+        }
+        try
+        {
+            await load.ConfigureAwait(true);
+        }
+        catch (Exception)
+        {
+            // 由 OpenDetailAsync 报。
         }
     }
 
@@ -430,6 +473,10 @@ public sealed class ContainerDetailViewModel : ObservableObject, IAsyncDisposabl
     /// <summary>列表刷新后同步这一行的新状态。</summary>
     public void ApplySummary(ContainerRow row)
     {
+        if (_disposed)
+        {
+            return;
+        }
         _row = row;
         OnPropertiesChanged(nameof(Name), nameof(Status), nameof(Tone), nameof(IsRunning), nameof(IsPaused),
             nameof(PauseLabel), nameof(ComposePath), nameof(HasCompose));
@@ -533,6 +580,12 @@ public sealed class ContainerDetailViewModel : ObservableObject, IAsyncDisposabl
         switch (tab)
         {
             case DetailTab.Logs:
+                // 日志的解帧方式取决于 inspect 里的 TTY:抽屉刚打开就点日志时,先等 inspect 落地。
+                await AwaitLoadAsync().ConfigureAwait(true);
+                if (_disposed)
+                {
+                    return;
+                }
                 await Logs.EnsureStartedAsync().ConfigureAwait(true);
                 break;
             case DetailTab.Files:
@@ -542,7 +595,7 @@ public sealed class ContainerDetailViewModel : ObservableObject, IAsyncDisposabl
                 await Terminal.EnsureStartedAsync().ConfigureAwait(true);
                 break;
             case DetailTab.Stats:
-                await RefreshProcessesAsync(_shell.Lifetime).ConfigureAwait(true);
+                await RefreshProcessesAsync(_lifeToken).ConfigureAwait(true);
                 break;
         }
     }
@@ -570,6 +623,10 @@ public sealed class ContainerDetailViewModel : ObservableObject, IAsyncDisposabl
         {
             ContainerTopResult top = await client.TopAsync(ContainerId, cancellationToken: cancellationToken)
                                                  .ConfigureAwait(true);
+            if (_disposed)
+            {
+                return;
+            }
             Processes.Clear();
             foreach (ProcessRow row in ProcessTable.Normalize(top))
             {
@@ -577,6 +634,10 @@ public sealed class ContainerDetailViewModel : ObservableObject, IAsyncDisposabl
             }
             ProcessCpuTitle = ProcessTable.CpuColumnTitle(top);
             ProcessNote = Processes.Count == 0 ? "这一刻没有读到进程。" : "";
+        }
+        catch (OperationCanceledException) when (_disposed)
+        {
+            // 抽屉关了,没人再看这张表。
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -593,12 +654,12 @@ public sealed class ContainerDetailViewModel : ObservableObject, IAsyncDisposabl
     /// </summary>
     private void StartStatsStream()
     {
-        if (_shell.Client is not { } client)
+        if (_disposed || _shell.Client is not { } client)
         {
             return;
         }
         StopStatsStream();
-        _statsCts = CancellationTokenSource.CreateLinkedTokenSource(_shell.Lifetime);
+        _statsCts = CancellationTokenSource.CreateLinkedTokenSource(_lifeToken);
         CancellationToken token = _statsCts.Token;
         string id = ContainerId;
         _ = Task.Run(async () =>
@@ -694,8 +755,16 @@ public sealed class ContainerDetailViewModel : ObservableObject, IAsyncDisposabl
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        // 先取消:还在路上的 inspect、进程表、stats 都挂在这上面,回来之后看到的是"已经关了"。
+        await _life.CancelAsync().ConfigureAwait(false);
         StopStatsStream();
         await Logs.DisposeAsync().ConfigureAwait(false);
         await Terminal.DisposeAsync().ConfigureAwait(false);
+        _life.Dispose();
     }
 }

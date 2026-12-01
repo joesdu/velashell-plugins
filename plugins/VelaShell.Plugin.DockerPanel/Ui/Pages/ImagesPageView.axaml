@@ -192,7 +192,7 @@
                       Classes.selected="{Binding Selected}">
               <!-- 列定义与列头**逐字一致**,宽度回绑列头那份 Columns —— 两处必须一起改。
                    6px 的那几列是列头上拖拽轨道的位置,行里只留出同样的空当。 -->
-              <Grid Height="32" ClipToBounds="True">
+              <Grid Height="{Binding $parent[ItemsControl].((pages:ImagesPageViewModel)DataContext).RowHeight, FallbackValue=32}" ClipToBounds="True">
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="26" />
                   <ColumnDefinition Width="{Binding Owner.Columns.Repo}" MinWidth="120" />

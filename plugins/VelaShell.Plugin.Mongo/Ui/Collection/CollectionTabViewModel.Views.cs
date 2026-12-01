@@ -123,7 +123,11 @@ internal sealed partial class CollectionTabViewModel
         set => SetProperty(ref field, value);
     } = true;
 
-    /// <summary>重建卡片(只在 JSON 视图可见时)。正在编辑的卡片保留,免得刷新把用户敲了一半的文本冲掉。</summary>
+    /// <summary>
+    /// 重建卡片(只在 JSON 视图可见时)。正在编辑的卡片保留,免得刷新把用户敲了一半的文本冲掉:
+    /// 行没换就原样留着;重查之后行对象是新的,按 <c>_id</c>(暂存的新文档按暂存身份)认出同一份文档,
+    /// 新卡片接过旧卡片的编辑文本与基线。
+    /// </summary>
     internal void RebuildCards()
     {
         if (ViewMode != CollectionViewMode.Json)
@@ -135,8 +139,19 @@ internal sealed partial class CollectionTabViewModel
         foreach (CollectionRow row in Rows)
         {
             JsonCardViewModel? kept = editing.GetValueOrDefault(row)
-                                      ?? editing.Values.FirstOrDefault(c => c.Row.Id is { } id && id.Equals(row.Id));
-            cards.Add(kept is not null && ReferenceEquals(kept.Row, row) ? kept : new JsonCardViewModel(this, row));
+                                      ?? editing.Values.FirstOrDefault(c => c.Row.Insert is null && c.Row.Id is { } id && id.Equals(row.Id)
+                                                                            || c.Row.Insert is { } insert && ReferenceEquals(insert, row.Insert));
+            if (kept is not null && ReferenceEquals(kept.Row, row))
+            {
+                cards.Add(kept);
+                continue;
+            }
+            var card = new JsonCardViewModel(this, row);
+            if (kept is not null)
+            {
+                card.AdoptEditFrom(kept);
+            }
+            cards.Add(card);
         }
         Cards = [with(cards)];
         SyncCardSelection();

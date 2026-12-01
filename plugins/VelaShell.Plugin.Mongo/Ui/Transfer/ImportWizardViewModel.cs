@@ -46,6 +46,7 @@ internal sealed class ImportWizardViewModel : XferWizardViewModel
     private CancellationTokenSource? _run;
     private string _resultTone = "ok";
     private string? _errorReport;
+    private string? _backupFile;
     private long _inserted;
     private long _updated;
     private long _skipped;
@@ -89,12 +90,19 @@ internal sealed class ImportWizardViewModel : XferWizardViewModel
             EditingDate = false;
             await DryRunAsync().ConfigureAwait(true);
         });
-        StopCommand = new RelayCommand(() => _run?.Cancel(), () => IsRunning);
+        StopCommand = new AsyncCommand(StopAsync, () => IsRunning);
         OpenReportCommand = new RelayCommand(() =>
         {
             if (_errorReport is { } report)
             {
                 Reveal(report);
+            }
+        });
+        OpenBackupCommand = new RelayCommand(() =>
+        {
+            if (_backupFile is { } backup)
+            {
+                Reveal(backup);
             }
         });
         SaveProfileCommand = new AsyncCommand(SaveProfileAsync);
@@ -523,14 +531,23 @@ internal sealed class ImportWizardViewModel : XferWizardViewModel
     /// <summary>有错误报告。</summary>
     public bool HasErrorReport => _errorReport is not null;
 
+    /// <summary>覆盖前备份的路径。</summary>
+    public string BackupFile => _backupFile ?? "";
+
+    /// <summary>有覆盖前备份。</summary>
+    public bool HasBackupFile => _backupFile is not null;
+
     /// <summary>执行日志。</summary>
     public ObservableCollection<XferLogLine> RunLog { get; } = [];
 
     /// <summary>停止导入。</summary>
-    public RelayCommand StopCommand { get; }
+    public AsyncCommand StopCommand { get; }
 
     /// <summary>打开错误报告(在资源管理器中显示)。</summary>
     public RelayCommand OpenReportCommand { get; }
+
+    /// <summary>打开覆盖前备份(在资源管理器中显示)。</summary>
+    public RelayCommand OpenBackupCommand { get; }
 
     /// <summary>保存为导入配置。</summary>
     public AsyncCommand SaveProfileCommand { get; }
@@ -634,7 +651,10 @@ internal sealed class ImportWizardViewModel : XferWizardViewModel
             {
                 return;
             }
-            BuildMappings();
+            if (!await BuildMappingsAsync().ConfigureAwait(true))
+            {
+                return;
+            }
             _ = CountAsync(current);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
@@ -708,24 +728,30 @@ internal sealed class ImportWizardViewModel : XferWizardViewModel
 
     // ── 映射 ────────────────────────────────────────────────────────────
 
-    private void BuildMappings()
+    /// <summary>按抽样生成映射;返回 <see langword="false" /> 表示读抽样期间文件又换了(结果作废)。</summary>
+    private async Task<bool> BuildMappingsAsync()
     {
         if (_source is not { } source)
         {
-            return;
+            return false;
+        }
+        // 读开头 200 条要解码 / 解析(大 JSON 文档、GBK 解码):放到线程池,别卡 UI 线程。
+        (IReadOnlyList<string> header, List<ImportRecord> samples) = await Task.Run(() =>
+        {
+            var rows = new List<ImportRecord>();
+            using IImportReader reader = source.Open();
+            while (rows.Count < SampleRows && reader.TryRead(out ImportRecord record))
+            {
+                rows.Add(record);
+            }
+            return (reader.Header, rows);
+        }).ConfigureAwait(true);
+        if (!ReferenceEquals(source, _source))
+        {
+            return false;
         }
         var previous = Mappings.GroupBy(static m => m.Source, StringComparer.Ordinal).ToDictionary(static g => g.Key, static g => g.First(), StringComparer.Ordinal);
         Mappings.Clear();
-        var samples = new List<ImportRecord>();
-        IReadOnlyList<string> header;
-        using (IImportReader reader = source.Open())
-        {
-            header = reader.Header;
-            while (samples.Count < SampleRows && reader.TryRead(out ImportRecord record))
-            {
-                samples.Add(record);
-            }
-        }
         if (source.Format == ImportFormat.Csv)
         {
             for (int i = 0; i < header.Count; i++)
@@ -765,6 +791,7 @@ internal sealed class ImportWizardViewModel : XferWizardViewModel
         }
         RefreshMatchKeys();
         UpdateMappingSummary();
+        return true;
     }
 
     private void AddMapping(string source, int index, string sample, string target, XferOption kind, Dictionary<string, ImportMappingRow> previous)
@@ -1162,8 +1189,10 @@ internal sealed class ImportWizardViewModel : XferWizardViewModel
         EnterRunStep();
         RunLog.Clear();
         _errorReport = null;
+        _backupFile = null;
         _inserted = _updated = _skipped = 0;
-        RaisePropertiesChanged(nameof(InsertedText), nameof(UpdatedText), nameof(SkippedText), nameof(ErrorReport), nameof(HasErrorReport));
+        RaisePropertiesChanged(nameof(InsertedText), nameof(UpdatedText), nameof(SkippedText), nameof(ErrorReport), nameof(HasErrorReport),
+            nameof(BackupFile), nameof(HasBackupFile));
         ResultText = "";
         Progress = 0;
         StopCommand.RaiseCanExecuteChanged();
@@ -1171,12 +1200,31 @@ internal sealed class ImportWizardViewModel : XferWizardViewModel
         AddLog(Loc.Format("Imp_LogStart", Path.GetFileName(source.Path), TargetNamespace, ModeName(_mode)), XferTone.Normal);
         _run = new CancellationTokenSource();
         CancellationToken token = _run.Token;
-        var progress = new Progress<ImportProgress>(OnProgress);
+        // 进度是投递过来的:结果落定之后才到的那一条(最多晚一批)不许把精确计数盖回去。
+        bool settled = false;
+        var progress = new Progress<ImportProgress>(p =>
+        {
+            if (!settled)
+            {
+                OnProgress(p);
+            }
+        });
         try
         {
             ImportResult result = await Task.Run(() => ImportRunner.RunAsync(Workspace.Connection, job, Loc, progress, token), token).ConfigureAwait(true);
+            settled = true;
             _errorReport = result.ErrorReport;
-            RaisePropertiesChanged(nameof(ErrorReport), nameof(HasErrorReport));
+            _backupFile = result.BackupFile;
+            _inserted = result.Inserted;
+            _updated = result.Updated;
+            _skipped = result.Skipped;
+            RaisePropertiesChanged(nameof(ErrorReport), nameof(HasErrorReport), nameof(BackupFile), nameof(HasBackupFile),
+                nameof(InsertedText), nameof(UpdatedText), nameof(SkippedText));
+            if (result.Cancelled || result.Failure is not null)
+            {
+                await FinishPartialAsync(result).ConfigureAwait(true);
+                return;
+            }
             _resultTone = result.Stopped ? "warn" : "ok";
             Progress = 100;
             PercentText = "100%";
@@ -1194,23 +1242,13 @@ internal sealed class ImportWizardViewModel : XferWizardViewModel
                 AddLog(Loc.Format("Imp_LogBackup", backup), XferTone.Muted);
             }
             await Workspace.RefreshTreeAsync(Database).ConfigureAwait(true);
-            FinishRun(new ToastRequest
-            {
-                Title = Loc.Format("Imp_ToastDone", BsonText.Grouped(result.Inserted + result.Updated)),
-                Detail = Loc.Format("Imp_ToastDetail", BsonText.Grouped(result.Inserted), BsonText.Grouped(result.Updated), BsonText.Grouped(result.Skipped)),
-                Kind = result.Skipped > 0 ? ToastKind.Warning : ToastKind.Success,
-                ActionLabel = result.ErrorReport is not null ? Loc["Imp_OpenReport"] : null,
-                Action = result.ErrorReport is { } path ? () =>
-                {
-                    Reveal(path);
-                    return Task.CompletedTask;
-                }
-                : null,
-                Duration = TimeSpan.FromSeconds(8)
-            });
+            FinishRun(ResultToast(result, Loc.Format("Imp_ToastDone", BsonText.Grouped(result.Inserted + result.Updated)),
+                result.Skipped > 0 ? ToastKind.Warning : ToastKind.Success));
         }
         catch (OperationCanceledException)
         {
+            // 只剩"还没开跑就取消"这一种:跑起来之后的取消由 ImportRunner 收成部分结果。
+            settled = true;
             _resultTone = "warn";
             ResultText = Loc.Format("Imp_Cancelled", InsertedText, UpdatedText);
             RaisePropertiesChanged(nameof(ResultOk), nameof(ResultFailed));
@@ -1222,6 +1260,7 @@ internal sealed class ImportWizardViewModel : XferWizardViewModel
         catch (Exception ex)
         {
             // 任何失败都要让执行页落到"失败"(而不是永远停在"进行中"),原因写进日志。
+            settled = true;
             Workspace.Log.Error("Import failed.", ex);
             string reason = MongoConnector.Describe(ex);
             _resultTone = "err";
@@ -1237,6 +1276,81 @@ internal sealed class ImportWizardViewModel : XferWizardViewModel
             _run = null;
             StopCommand.RaiseCanExecuteChanged();
         }
+    }
+
+    /// <summary>停止导入:与数据传输一样先确认 —— 停下来的导入不能"继续",只能重导。</summary>
+    private async Task StopAsync()
+    {
+        if (_run is null)
+        {
+            return;
+        }
+        if (!await Workspace.ConfirmAsync(new()
+        {
+            Title = Loc["Imp_StopTitle"],
+            Message = Loc["Imp_StopBody"],
+            ConfirmLabel = Loc["Imp_Stop"],
+            IconKey = "Mongo.octagon-x"
+        }).ConfigureAwait(true))
+        {
+            return;
+        }
+        _run?.Cancel();
+    }
+
+    /// <summary>取消或中途失败:计数是服务器已确认的那些,错误报告与备份照样给出路径。</summary>
+    private async Task FinishPartialAsync(ImportResult result)
+    {
+        bool cancelled = result.Failure is null;
+        if (result.Failure is { } ex)
+        {
+            Workspace.Log.Error("Import failed.", ex);
+        }
+        _resultTone = cancelled ? "warn" : "err";
+        ResultText = cancelled
+            ? Loc.Format("Imp_Cancelled", BsonText.Grouped(result.Inserted), BsonText.Grouped(result.Updated))
+            : Loc.Format("Imp_FailedPartial", MongoConnector.Describe(result.Failure!), BsonText.Grouped(result.Inserted), BsonText.Grouped(result.Updated));
+        RaisePropertiesChanged(nameof(ResultOk), nameof(ResultFailed));
+        Steps[RunStep].Summary = Loc[cancelled ? "Xfer_Cancelled" : "Xfer_Failed"];
+        AddLog(ResultText, cancelled ? XferTone.Warn : XferTone.Error);
+        if (result.ErrorReport is { } report)
+        {
+            AddLog(Loc.Format("Imp_LogReport", report), XferTone.Warn);
+        }
+        if (result.BackupFile is { } backup)
+        {
+            AddLog(Loc.Format("Imp_LogBackup", backup), XferTone.Muted);
+        }
+        if (result.Inserted + result.Updated > 0)
+        {
+            await Workspace.RefreshTreeAsync(Database).ConfigureAwait(true);
+        }
+        FinishRun(ResultToast(result, ResultText, cancelled ? ToastKind.Info : ToastKind.Error));
+    }
+
+    /// <summary>结束提示:计数 + 备份路径;有错误报告时动作是打开它,否则是打开备份。</summary>
+    private ToastRequest ResultToast(ImportResult result, string title, ToastKind kind)
+    {
+        string detail = Loc.Format("Imp_ToastDetail", BsonText.Grouped(result.Inserted), BsonText.Grouped(result.Updated), BsonText.Grouped(result.Skipped));
+        if (result.BackupFile is { } backup)
+        {
+            detail += Environment.NewLine + Loc.Format("Imp_LogBackup", backup);
+        }
+        string? reveal = result.ErrorReport ?? result.BackupFile;
+        return new ToastRequest
+        {
+            Title = title,
+            Detail = detail,
+            Kind = kind,
+            ActionLabel = reveal is null ? null : Loc[result.ErrorReport is not null ? "Imp_OpenReport" : "Imp_OpenBackup"],
+            Action = reveal is { } path ? () =>
+            {
+                Reveal(path);
+                return Task.CompletedTask;
+            }
+            : null,
+            Duration = TimeSpan.FromSeconds(8)
+        };
     }
 
     private void OnProgress(ImportProgress p)

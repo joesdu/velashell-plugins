@@ -171,7 +171,8 @@ internal sealed record ExplainAdvice(string ReasonKey, string ReasonArgument, Bs
 /// <para>
 /// 认三种形态:find 的 <c>queryPlanner + executionStats</c>;aggregate 的 <c>stages[0].$cursor</c> 包裹
 /// (其后是 <c>$group</c> / <c>$sort</c> 这些管道阶段);分片集群的 <c>shards[]</c>(取第一个分片,尽力而为)。
-/// SBE 引擎的 <c>queryPlan</c> 也按经典形状读。认不出的字段一概忽略 —— 解读失败不该让原始 JSON 也看不到。
+/// SBE 引擎(<c>explainVersion: "2"</c>)的阶段树按 <c>winningPlan.queryPlan</c> 建 —— 它的 <c>executionStages</c> 是槽位执行树,
+/// 不是查询计划的形状;各节点的统计按 <c>planNodeId</c> 尽力从槽位树里取,总数取 <c>executionStats</c> 顶层。认不出的字段一概忽略 —— 解读失败不该让原始 JSON 也看不到。
 /// </para>
 /// </summary>
 internal sealed class ExplainPlan
@@ -298,8 +299,13 @@ internal sealed class ExplainPlan
         }
 
         BsonDocument? winning = Unwrap(queryPlanner.GetValue("winningPlan", null) as BsonDocument);
-        BsonDocument? executionRoot = Unwrap(executionStats?.GetValue("executionStages", null) as BsonDocument);
+        // explainVersion "2"(SBE,7.0+ 把 $group / $lookup 下推之后):executionStages 是槽位执行树
+        // (project / group / ixseek …),不是查询计划的形状。树按 winningPlan.queryPlan 建,
+        // 每个节点的统计按 planNodeId 从槽位树里尽力取(取不到就留空),总数仍取 executionStats 顶层。
+        bool sbe = IsSbe(explain) || IsSbe(queryPlanner);
+        BsonDocument? executionRoot = sbe ? null : Unwrap(executionStats?.GetValue("executionStages", null) as BsonDocument);
         BsonDocument? root = executionRoot ?? winning;
+        Dictionary<int, SbeStats>? sbeStats = sbe && executionStats?.GetValue("executionStages", null) is BsonDocument slots ? CollectSbeStats(slots) : null;
 
         // 树:管道阶段在上(最后一个是根),查询层的阶段树挂在最下面那个管道阶段之下。
         var tree = new List<ExplainStage>();
@@ -316,7 +322,7 @@ internal sealed class ExplainPlan
             };
             tree.Add(pipelineStages[p]);
         }
-        ExplainStage? rootStage = root is null ? null : Build(root, pipelineStages.Count, tree);
+        ExplainStage? rootStage = root is null ? null : Build(root, pipelineStages.Count, tree, sbeStats);
         var linear = new List<ExplainStage>();
         for (ExplainStage? s = rootStage; s is not null; s = s.Children.Count > 0 ? s.Children[0] : null)
         {
@@ -438,7 +444,63 @@ internal sealed class ExplainPlan
         return stage;
     }
 
-    private static ExplainStage Build(BsonDocument raw, int depth, List<ExplainStage> tree)
+    /// <summary>SBE 槽位树里同一个 planNodeId 的统计:输出取最外层那个槽位阶段,扫描键数累加。</summary>
+    private sealed record SbeStats(long? NReturned, long? CumulativeMs, long? KeysExamined, bool? IsEof);
+
+    private static bool IsSbe(BsonDocument document) =>
+        document.GetValue("explainVersion", null) is BsonString { Value: "2" };
+
+    /// <summary>
+    /// 按 planNodeId 汇总 SBE 槽位树的统计。一个查询计划节点会展开成几个槽位阶段(GROUP → project / group / project),
+    /// 先序遍历遇到的第一个(最外层)就是这个节点的输出。分片时只看第一个分片(与经典形态一致)。
+    /// </summary>
+    private static Dictionary<int, SbeStats> CollectSbeStats(BsonDocument root)
+    {
+        var result = new Dictionary<int, SbeStats>();
+        void Walk(BsonDocument stage)
+        {
+            if (stage.GetValue("planNodeId", null) is { IsNumeric: true } id)
+            {
+                int key = id.ToInt32();
+                long? keys = Long(stage, "keysExamined");
+                if (result.TryGetValue(key, out SbeStats? seen))
+                {
+                    if (keys is not null)
+                    {
+                        result[key] = seen with { KeysExamined = (seen.KeysExamined ?? 0) + keys };
+                    }
+                }
+                else
+                {
+                    result[key] = new SbeStats(Long(stage, "nReturned"), Long(stage, "executionTimeMillisEstimate"), keys,
+                        stage.TryGetValue("isEOF", out BsonValue eof) ? eof.ToBoolean() : null);
+                }
+            }
+            foreach (string child in (string[])["inputStage", "outerStage", "innerStage", "thenStage", "elseStage"])
+            {
+                if (stage.GetValue(child, null) is BsonDocument next)
+                {
+                    Walk(next);
+                }
+            }
+            if (stage.GetValue("inputStages", null) is BsonArray many)
+            {
+                foreach (BsonDocument next in many.OfType<BsonDocument>())
+                {
+                    Walk(next);
+                }
+            }
+            if (stage.GetValue("shards", null) is BsonArray shards && shards.Count > 0 && shards[0] is BsonDocument shard
+                && shard.GetValue("executionStages", null) is BsonDocument shardStages)
+            {
+                Walk(shardStages);
+            }
+        }
+        Walk(root);
+        return result;
+    }
+
+    private static ExplainStage Build(BsonDocument raw, int depth, List<ExplainStage> tree, Dictionary<int, SbeStats>? sbe = null)
     {
         var children = new List<BsonDocument>();
         if (raw.GetValue("inputStage", null) is BsonDocument input)
@@ -459,23 +521,26 @@ internal sealed class ExplainPlan
         }
         int index = tree.Count;
         tree.Add(null!);
-        var built = children.Select(c => Build(c, depth + 1, tree)).ToList();
+        var built = children.Select(c => Build(c, depth + 1, tree, sbe)).ToList();
+        // SBE:queryPlan 节点本身不带统计,按 planNodeId 去槽位树里取;docsExamined / works 槽位树里没有对应量,留空。
+        SbeStats? slot = sbe is not null && raw.GetValue("planNodeId", null) is { IsNumeric: true } nodeId
+                         && sbe.TryGetValue(nodeId.ToInt32(), out SbeStats? found) ? found : null;
         var stage = new ExplainStage
         {
             Name = raw.GetValue("stage", "?").ToString() ?? "?",
             Raw = raw,
             Depth = depth,
-            NReturned = Long(raw, "nReturned"),
-            KeysExamined = Long(raw, "keysExamined"),
+            NReturned = Long(raw, "nReturned") ?? slot?.NReturned,
+            KeysExamined = Long(raw, "keysExamined") ?? slot?.KeysExamined,
             DocsExamined = Long(raw, "docsExamined"),
             Works = Long(raw, "works"),
-            CumulativeMs = Long(raw, "executionTimeMillisEstimate"),
+            CumulativeMs = Long(raw, "executionTimeMillisEstimate") ?? slot?.CumulativeMs,
             IndexName = raw.GetValue("indexName", null)?.ToString(),
             KeyPattern = raw.GetValue("keyPattern", null) as BsonDocument,
             Direction = raw.GetValue("direction", null)?.ToString(),
             Bounds = raw.GetValue("indexBounds", null) is BsonDocument bounds ? FormatBounds(bounds) : null,
             Filter = raw.GetValue("filter", null) as BsonDocument,
-            IsEof = raw.TryGetValue("isEOF", out BsonValue eof) ? eof.ToBoolean() : null,
+            IsEof = raw.TryGetValue("isEOF", out BsonValue eof) ? eof.ToBoolean() : slot?.IsEof,
             Children = built
         };
         tree[index] = stage;
@@ -531,7 +596,7 @@ internal sealed class ExplainPlan
         }
         string winnerChain = Chain(winning);
         BsonDocument? winnerStats = all?.OfType<BsonDocument>()
-            .FirstOrDefault(p => p.GetValue("executionStages", null) is BsonDocument s && Chain(Unwrap(s)!) == winnerChain);
+            .FirstOrDefault(p => p.GetValue("executionStages", null) is BsonDocument s && SameChain(Chain(Unwrap(s)!), winnerChain));
         candidates.Add(Candidate(true, winnerChain, winnerStats));
         var used = new HashSet<BsonDocument>(ReferenceEqualityComparer.Instance);
         if (winnerStats is not null)
@@ -542,7 +607,7 @@ internal sealed class ExplainPlan
         {
             string chain = Chain(Unwrap(plan)!);
             BsonDocument? stats = all?.OfType<BsonDocument>()
-                .FirstOrDefault(p => !used.Contains(p) && p.GetValue("executionStages", null) is BsonDocument s && Chain(Unwrap(s)!) == chain);
+                .FirstOrDefault(p => !used.Contains(p) && p.GetValue("executionStages", null) is BsonDocument s && SameChain(Chain(Unwrap(s)!), chain));
             if (stats is not null)
             {
                 _ = used.Add(stats);
@@ -551,6 +616,13 @@ internal sealed class ExplainPlan
         }
         return candidates;
     }
+
+    /// <summary>
+    /// 试运行的阶段链与计划链对得上:相同,或试运行链是计划链的开头 —— SBE 下多计划试运行发生在下推 $group 之前
+    /// (试运行是 <c>IXSCAN → PROJECTION_COVERED</c>,获胜计划是 <c>IXSCAN → PROJECTION_COVERED → GROUP</c>)。
+    /// </summary>
+    private static bool SameChain(string trial, string plan) =>
+        trial == plan || plan.StartsWith(trial + " → ", StringComparison.Ordinal);
 
     private static ExplainCandidate Candidate(bool winner, string chain, BsonDocument? stats) => new(
         winner,

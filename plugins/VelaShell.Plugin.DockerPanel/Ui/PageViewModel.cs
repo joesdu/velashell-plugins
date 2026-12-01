@@ -34,11 +34,30 @@ public enum PanelPage
 /// 就能同时喂饱所有页面,而不是每页各挂一个定时器把远端敲成筛子。
 /// </para>
 /// </summary>
-public abstract class PageViewModel(DockerPanelViewModel shell) : ObservableObject
+public abstract class PageViewModel : ObservableObject
 {
+    /// <summary>建页面。</summary>
+    protected PageViewModel(DockerPanelViewModel shell)
+    {
+        Shell = shell;
+        // 设置里的「紧凑行高」改了,列表行要跟着变 —— 行模板绑的是这一页的 RowHeight。
+        shell.Settings.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(PanelSettings.RowHeight))
+            {
+                OnPropertyChanged(nameof(RowHeight));
+            }
+        };
+    }
 
     /// <summary>外壳(拿客户端、闸门、任务中心、反馈)。</summary>
-    protected DockerPanelViewModel Shell { get; } = shell;
+    protected DockerPanelViewModel Shell { get; }
+
+    /// <summary>
+    /// 列表数据行的行高(设置里的「紧凑行高」:32 / 40)。
+    /// 32 取自设计稿 <c>C/ContainerRow</c>,与宿主 28px 的偏离见 README。
+    /// </summary>
+    public double RowHeight => Shell.Settings.RowHeight;
 
     /// <summary>当前端点的客户端;还没连上时为 <see langword="null" />。</summary>
     protected DockerClient? Client => Shell.Client;

@@ -494,17 +494,15 @@ internal static class UserAdmin
     {
         foreach (string item in SplitList(text))
         {
-            string host = item;
             int slash = item.IndexOf('/');
-            if (slash >= 0)
+            string host = slash >= 0 ? item[..slash] : item;
+            if (!System.Net.IPAddress.TryParse(host, out System.Net.IPAddress? address))
             {
-                host = item[..slash];
-                if (!int.TryParse(item[(slash + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out int bits) || bits > 128)
-                {
-                    return item;
-                }
+                return item;
             }
-            if (!System.Net.IPAddress.TryParse(host, out _))
+            // 前缀长度上限按地址族:IPv4 32 位,IPv6 128 位(10.0.0.0/33 服务器会拒)。
+            int maxBits = address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 32 : 128;
+            if (slash >= 0 && (!int.TryParse(item[(slash + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out int bits) || bits > maxBits))
             {
                 return item;
             }

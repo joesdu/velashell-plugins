@@ -250,6 +250,12 @@ internal sealed partial class CollectionTabViewModel : WorkspaceTab
         }
     } = [];
 
+    /// <summary>
+    /// 网格里建控件的列区间(<see cref="CollectionRow.VisibleCells" />),由网格视图按水平视口算好写进来;
+    /// 没有视图时是全部列。
+    /// </summary>
+    internal CellWindow CellWindow { get; set; } = CellWindow.All;
+
     /// <summary>本页从服务器读到的文档。</summary>
     public IReadOnlyList<BsonDocument> Documents => _documents;
 
@@ -465,13 +471,22 @@ internal sealed partial class CollectionTabViewModel : WorkspaceTab
         }
     }
 
-    /// <summary>把一页结果铺进网格(并按需重建树 / 卡片)。</summary>
-    private void ApplyResults(List<BsonDocument> documents, int firstNumber)
+    /// <summary>
+    /// 把一页结果铺进网格(并按需重建树 / 卡片)。<paramref name="scan" /> 是本页文档的列统计 ——
+    /// 查询那边在线程池上先算好(一页上万份文档逐个过字段不该压在 UI 线程上);没给就当场算。
+    /// </summary>
+    private void ApplyResults(List<BsonDocument> documents, int firstNumber, ColumnScan? scan = null)
     {
         BsonValue? keepId = _selectedRow?.Id;
         int? keepInsert = _selectedRow?.Insert?.Key;
         _documents = documents;
-        Columns = BuildColumns(documents, Staging.Inserts.Select(static i => i.Document));
+        scan ??= ColumnScan.Of(documents);
+        // 暂存的新文档在 UI 线程上改,只能在这里并进来(通常没几份)。
+        foreach (StagedInsert insert in Staging.Inserts)
+        {
+            scan.Add(insert.Document);
+        }
+        Columns = BuildColumns(scan);
         var rows = new List<CollectionRow>(documents.Count + Staging.InsertCount);
         for (int i = 0; i < documents.Count; i++)
         {
@@ -506,32 +521,9 @@ internal sealed partial class CollectionTabViewModel : WorkspaceTab
     /// 列:本页文档顶层字段的并集,按首次出现顺序(<c>_id</c> 在前);宽度按类型与内容估,
     /// 用户拖过的宽度在翻页 / 重查之间保留(同名列沿用旧宽度)。
     /// </summary>
-    private List<CollectionColumn> BuildColumns(IReadOnlyList<BsonDocument> documents, IEnumerable<BsonDocument> extra)
+    private List<CollectionColumn> BuildColumns(ColumnScan scan)
     {
-        var order = new List<string>();
-        var kinds = new Dictionary<string, Dictionary<BsonKind, int>>(StringComparer.Ordinal);
-        var lengths = new Dictionary<string, int>(StringComparer.Ordinal);
-        int seen = 0;
-        foreach (BsonDocument doc in documents.Concat(extra))
-        {
-            // 宽度只看前 200 份就够估了;5 万行的页里逐格算显示文本是白花几百毫秒。
-            bool measure = seen++ < 200;
-            foreach (BsonElement element in doc)
-            {
-                if (!kinds.TryGetValue(element.Name, out Dictionary<BsonKind, int>? counts))
-                {
-                    counts = [];
-                    kinds[element.Name] = counts;
-                    order.Add(element.Name);
-                }
-                BsonKind kind = BsonKinds.Of(element.Value);
-                counts[kind] = counts.GetValueOrDefault(kind) + 1;
-                if (measure && lengths.GetValueOrDefault(element.Name) < 40)
-                {
-                    lengths[element.Name] = Math.Max(lengths.GetValueOrDefault(element.Name), BsonText.Cell(element.Value).Length);
-                }
-            }
-        }
+        List<string> order = [.. scan.Order];
         if (order.Remove("_id"))
         {
             order.Insert(0, "_id");
@@ -541,8 +533,8 @@ internal sealed partial class CollectionTabViewModel : WorkspaceTab
         var columns = new List<CollectionColumn>(order.Count);
         foreach (string name in order)
         {
-            BsonKind kind = Dominant(kinds[name]);
-            double width = previous.TryGetValue(name, out CollectionColumn? old) ? old.Width : EstimateWidth(name, kind, lengths.GetValueOrDefault(name));
+            BsonKind kind = Dominant(scan.Kinds[name]);
+            double width = previous.TryGetValue(name, out CollectionColumn? old) ? old.Width : EstimateWidth(name, kind, scan.Lengths.GetValueOrDefault(name));
             var column = new CollectionColumn(name, kind, width);
             if (sort.TryGetValue(name, out BsonValue direction) && direction.IsNumeric)
             {
@@ -551,6 +543,57 @@ internal sealed partial class CollectionTabViewModel : WorkspaceTab
             columns.Add(column);
         }
         return columns;
+    }
+
+    /// <summary>
+    /// 一页文档的列统计:顶层字段按首次出现的顺序、每列各类型出现次数、显示文本长度(估列宽用)。
+    /// 只碰传进来的文档,不碰视图模型 —— 查询在线程池上就能把它算完。
+    /// </summary>
+    internal sealed class ColumnScan
+    {
+        private int _seen;
+
+        /// <summary>字段名,按首次出现的顺序。</summary>
+        public List<string> Order { get; } = [];
+
+        /// <summary>字段 → 各类型出现次数。</summary>
+        public Dictionary<string, Dictionary<BsonKind, int>> Kinds { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>字段 → 显示文本的最大长度(封顶 40 就不再量)。</summary>
+        public Dictionary<string, int> Lengths { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>统计一组文档。</summary>
+        public static ColumnScan Of(IReadOnlyList<BsonDocument> documents)
+        {
+            var scan = new ColumnScan();
+            foreach (BsonDocument doc in documents)
+            {
+                scan.Add(doc);
+            }
+            return scan;
+        }
+
+        /// <summary>并进一份文档。</summary>
+        public void Add(BsonDocument doc)
+        {
+            // 宽度只看前 200 份就够估了;大页里逐格算显示文本是白花几百毫秒。
+            bool measure = _seen++ < 200;
+            foreach (BsonElement element in doc)
+            {
+                if (!Kinds.TryGetValue(element.Name, out Dictionary<BsonKind, int>? counts))
+                {
+                    counts = [];
+                    Kinds[element.Name] = counts;
+                    Order.Add(element.Name);
+                }
+                BsonKind kind = BsonKinds.Of(element.Value);
+                counts[kind] = counts.GetValueOrDefault(kind) + 1;
+                if (measure && Lengths.GetValueOrDefault(element.Name) < 40)
+                {
+                    Lengths[element.Name] = Math.Max(Lengths.GetValueOrDefault(element.Name), BsonText.Cell(element.Value).Length);
+                }
+            }
+        }
     }
 
     /// <summary>一列的主导类型:出现最多的那种,null 与缺失不计;全是 null 时就是 null。</summary>
@@ -663,15 +706,7 @@ internal sealed partial class CollectionTabViewModel : WorkspaceTab
     private readonly CancellationTokenSource _lifetime = new();
 
     private void OnGuardChanged() => Dispatcher.UIThread.Post(() =>
-    {
-        RaisePropertiesChanged(nameof(CanEdit), nameof(ShowReadOnlyBanner), nameof(ShowViewBanner), nameof(ReadOnlyTitle));
-        if (!Workspace.Guard.IsReadOnly)
-        {
-            return;
-        }
-        _relockTimer?.Stop();
-        _relockTimer = null;
-    });
+        RaisePropertiesChanged(nameof(CanEdit), nameof(ShowReadOnlyBanner), nameof(ShowViewBanner), nameof(ReadOnlyTitle)));
 
     /// <inheritdoc />
     public override void Dispose()
@@ -683,9 +718,14 @@ internal sealed partial class CollectionTabViewModel : WorkspaceTab
         _disposed = true;
         Workspace.Guard.Changed -= OnGuardChanged;
         Staging.Changed -= OnStagingChanged;
-        _queryCts?.Cancel();
+        if (_queryCts is { } running)
+        {
+            // 关标签页时还在跑的查询:服务器那边也停下(不等它)。
+            running.Cancel();
+            KillOnServer(_queryComment);
+        }
         _longQueryTimer?.Stop();
-        _relockTimer?.Stop();
+        _conflicts.Clear();
         _lifetime.Cancel();
         _lifetime.Dispose();
         base.Dispose();

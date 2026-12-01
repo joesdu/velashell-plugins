@@ -182,6 +182,20 @@ internal sealed record AdvisorIndex(string Name, BsonDocument Key, BsonDocument 
 
     /// <summary>部分 / 稀疏索引(只覆盖一部分文档,不能拿来替代全量索引)。</summary>
     public bool Partial => Spec.Contains("partialFilterExpression") || Spec.GetValue("sparse", false).ToBoolean();
+
+    /// <summary>
+    /// TTL 索引(<c>expireAfterSeconds</c>)。它的活是后台按时删过期文档 —— TTL 线程的扫描不计入 <c>$indexStats</c> 的 ops,
+    /// "没人用"是假象;它也不能当成别的索引的冗余前缀删掉,删了过期文档就再也不会被清理。
+    /// </summary>
+    public bool Ttl => Spec.Contains("expireAfterSeconds");
+
+    /// <summary>排序规则;用简单二进制比较时为 <see langword="null" />。</summary>
+    public BsonDocument? Collation => Spec.GetValue("collation", null) as BsonDocument;
+
+    /// <summary>与 <paramref name="other" /> 的排序规则相同(都没有也算)。排序规则不同的索引服务的是不同的查询,不能互相替代。</summary>
+    public bool SameCollation(AdvisorIndex other) =>
+        Equals(Collation, other.Collation) || (Collation?.GetValue("locale", null)?.ToString() == "simple" && other.Collation is null)
+                                           || (other.Collation?.GetValue("locale", null)?.ToString() == "simple" && Collation is null);
 }
 
 /// <summary>建议的种类(设计稿 07「索引建议」的三种卡片)。</summary>
@@ -345,10 +359,18 @@ internal static class IndexAdvisor
     /// <param name="groups">慢查询组(<see cref="GroupSlowQueries" />)。</param>
     /// <param name="indexes">现有索引。</param>
     /// <param name="now">当前时间(UTC;单测注入)。</param>
-    public static IReadOnlyList<AdvisorSuggestion> Advise(IReadOnlyList<AdvisorQueryGroup> groups, IReadOnlyList<AdvisorIndex> indexes, DateTime now)
+    /// <param name="shardKey">
+    /// 分片集合的分片键(<c>config.collections</c> 的 <c>key</c>);未分片为 <see langword="null" />。
+    /// 以分片键为前缀的索引是分片键的支撑索引,删了分片就坏了 —— 不出"冗余 / 未使用"。
+    /// </param>
+    public static IReadOnlyList<AdvisorSuggestion> Advise(IReadOnlyList<AdvisorQueryGroup> groups, IReadOnlyList<AdvisorIndex> indexes, DateTime now,
+        BsonDocument? shardKey = null)
     {
         ArgumentNullException.ThrowIfNull(groups);
         ArgumentNullException.ThrowIfNull(indexes);
+        // 不能建议删的:_id、TTL、分片键的支撑索引。
+        bool Protected(AdvisorIndex index) =>
+            index.Name == "_id_" || index.Ttl || shardKey is { ElementCount: > 0 } && IsPrefix(shardKey, index.Key);
         var advice = new List<AdvisorSuggestion>();
         var suggested = new HashSet<string>(StringComparer.Ordinal);
         foreach (AdvisorQueryGroup group in groups)
@@ -373,13 +395,13 @@ internal static class IndexAdvisor
         }
         foreach (AdvisorIndex index in indexes)
         {
-            if (index.Name == "_id_" || index.Unique || index.Partial || index.Hidden
+            if (Protected(index) || index.Unique || index.Partial || index.Hidden
                 || ShapeOf(index.Spec) is not (IndexForm.Single or IndexForm.Compound))
             {
                 continue;
             }
             AdvisorIndex? cover = indexes.FirstOrDefault(other =>
-                other.Name != index.Name && !other.Hidden && !other.Partial
+                other.Name != index.Name && !other.Hidden && !other.Partial && index.SameCollation(other)
                 && other.Key.ElementCount > index.Key.ElementCount && IsPrefix(index.Key, other.Key));
             if (cover is not null)
             {
@@ -388,7 +410,8 @@ internal static class IndexAdvisor
         }
         foreach (AdvisorIndex index in indexes)
         {
-            if (index.Name == "_id_" || index.Hidden || index.Ops is not 0 || index.Since is not { } since)
+            // 唯一索引查询不走它也在干活(约束重复写入):$indexStats.ops 为 0 不等于没用。
+            if (Protected(index) || index.Unique || index.Hidden || index.Ops is not 0 || index.Since is not { } since)
             {
                 continue;
             }

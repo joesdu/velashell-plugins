@@ -109,7 +109,7 @@
     <StreamGeometry x:Key="Mongo.timer">M10 2 h4 M12 14 l3 -3 M4 14 a8 8 0 1 0 16 0 a8 8 0 1 0 -16 0 z</StreamGeometry>
   </UserControl.Resources>
 
-  <Grid RowDefinitions="36,Auto,*">
+  <Grid RowDefinitions="36,Auto,Auto,*">
 
     <!-- ══ 工具行 ══ -->
     <Border Grid.Row="0" Classes="toolrow">
@@ -161,8 +161,16 @@
       </DockPanel>
     </Border>
 
+    <!-- 刷新失败(权限不够、连接断了):一直挂着,直到下一次成功 -->
+    <Border Grid.Row="1" Classes="notice err" Margin="12,8,12,8" Padding="12,7" IsVisible="{Binding HasError}">
+      <StackPanel Orientation="Horizontal" Spacing="8">
+        <ui:Glyph Key="Mongo.circle-x" Size="13" Brush="{DynamicResource VelaError}" />
+        <TextBlock Classes="ui err wrap" Text="{Binding ErrorText}" />
+      </StackPanel>
+    </Border>
+
     <!-- ══ 当前操作 ══ -->
-    <Border Grid.Row="1" Background="{DynamicResource VelaBgTerminal}" BorderBrush="{DynamicResource VelaBorderPrimary}" BorderThickness="0,0,0,1">
+    <Border Grid.Row="2" Background="{DynamicResource VelaBgTerminal}" BorderBrush="{DynamicResource VelaBorderPrimary}" BorderThickness="0,0,0,1">
       <StackPanel>
         <Border Classes="sechead">
           <DockPanel>
@@ -223,7 +231,7 @@
     </Border>
 
     <!-- ══ 慢查询 | 详情 ══ -->
-    <Grid Grid.Row="2">
+    <Grid Grid.Row="3">
       <Grid.ColumnDefinitions>
         <ColumnDefinition Width="*" MinWidth="360" />
         <ColumnDefinition Width="0" />

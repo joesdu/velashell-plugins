@@ -23,7 +23,11 @@ public sealed partial class GridPaneView : UserControl
         GridList.TemplateApplied += (_, e) =>
         {
             _rowsScroll = e.NameScope.Find<ScrollViewer>("PART_ScrollViewer");
-            _rowsScroll?.ScrollChanged += (_, _) => HeaderScroll.Offset = new Vector(_rowsScroll.Offset.X, 0);
+            _rowsScroll?.ScrollChanged += (_, _) =>
+            {
+                HeaderScroll.Offset = new Vector(_rowsScroll.Offset.X, 0);
+                UpdateCellWindow(force: false);
+            };
         };
         GridList.AddHandler(PointerPressedEvent, OnPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
         GridList.AddHandler(KeyDownEvent, OnKeyDown, RoutingStrategies.Tunnel);
@@ -55,6 +59,137 @@ public sealed partial class GridPaneView : UserControl
     {
         _viewModel = viewModel;
         viewModel.RowAdded += GridList.ScrollIntoView;
+        viewModel.PropertyChanged += OnViewModelChanged;
+        WatchColumns(viewModel.GridColumns);
+        UpdateCellWindow(force: true);
+    }
+
+    // ── 水平虚拟化 ──────────────────────────────────────────────────────────
+
+    /// <summary>行号格的宽度(<c>Border.rownum</c>)。</summary>
+    private const double RowNumberWidth = 40;
+
+    /// <summary>视口两侧多建的宽度:横向滚动一小段时不必每一下都重建单元格。</summary>
+    private const double WindowBuffer = 320;
+
+    private IReadOnlyList<CollectionColumn> _watchedColumns = [];
+
+    private void OnViewModelChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        switch (e.PropertyName)
+        {
+            case nameof(CollectionTabViewModel.GridColumns):
+                // 列换了(重查、钻入 / 回退):在行绑上新列之前先把区间算好。
+                WatchColumns(_viewModel!.GridColumns);
+                UpdateCellWindow(force: true);
+                break;
+            case nameof(CollectionTabViewModel.CurrentColumn):
+                BringColumnIntoView(_viewModel!.CurrentColumn);
+                break;
+        }
+    }
+
+    private void WatchColumns(IReadOnlyList<CollectionColumn> columns)
+    {
+        foreach (CollectionColumn column in _watchedColumns)
+        {
+            column.PropertyChanged -= OnColumnChanged;
+        }
+        _watchedColumns = columns;
+        foreach (CollectionColumn column in columns)
+        {
+            column.PropertyChanged += OnColumnChanged;
+        }
+    }
+
+    /// <summary>列宽变了(拖、双击自适应):两段占位的宽度跟着变,区间也可能变。</summary>
+    private void OnColumnChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(CollectionColumn.Width))
+        {
+            UpdateCellWindow(force: true);
+        }
+    }
+
+    /// <summary>
+    /// 按水平视口算出要建控件的列区间,变了(或 <paramref name="force" />)就让已实现的行重取可见单元格。
+    /// 还没量出视口时(刚挂上、单测里没有窗口)不做虚拟化,全部列照建。
+    /// </summary>
+    private void UpdateCellWindow(bool force)
+    {
+        if (_viewModel is not { } vm)
+        {
+            return;
+        }
+        IReadOnlyList<CollectionColumn> columns = vm.GridColumns;
+        CellWindow window = CellWindow.All;
+        if (_rowsScroll is { Viewport.Width: > 0 } scroll)
+        {
+            double left = scroll.Offset.X - WindowBuffer;
+            double right = scroll.Offset.X + scroll.Viewport.Width + WindowBuffer;
+            double x = RowNumberWidth;
+            int first = columns.Count;
+            int last = columns.Count - 1;
+            for (int i = 0; i < columns.Count; i++)
+            {
+                double width = columns[i].Width;
+                if (x > right)
+                {
+                    last = i - 1;
+                    break;
+                }
+                if (first == columns.Count && x + width >= left)
+                {
+                    first = i;
+                }
+                x += width;
+            }
+            window = new CellWindow(first, last);
+        }
+        if (!force && window == vm.CellWindow)
+        {
+            return;
+        }
+        vm.CellWindow = window;
+        foreach (Control container in GridList.GetRealizedContainers())
+        {
+            if (container.DataContext is CollectionRow row)
+            {
+                row.RefreshWindow();
+            }
+        }
+    }
+
+    /// <summary>当前列换了(← →、Tab 编辑下一格):横向滚到它,好让它的单元格建出来、编辑框拿得到焦点。</summary>
+    private void BringColumnIntoView(CollectionColumn? column)
+    {
+        if (column is null || _viewModel is not { } vm || _rowsScroll is not { Viewport.Width: > 0 } scroll)
+        {
+            return;
+        }
+        double x = RowNumberWidth;
+        foreach (CollectionColumn c in vm.GridColumns)
+        {
+            if (ReferenceEquals(c, column))
+            {
+                double offset = scroll.Offset.X;
+                if (x < offset)
+                {
+                    // 行号格跟着内容一起滚:滚到第一列时把它也露出来。
+                    offset = Math.Max(0, x - RowNumberWidth);
+                }
+                else if (x + c.Width > offset + scroll.Viewport.Width)
+                {
+                    offset = x + c.Width - scroll.Viewport.Width;
+                }
+                if (Math.Abs(offset - scroll.Offset.X) > 0.5)
+                {
+                    scroll.Offset = new Vector(offset, scroll.Offset.Y);
+                }
+                return;
+            }
+            x += c.Width;
+        }
     }
 
     private void OnHeaderClick(object? sender, RoutedEventArgs e)

@@ -95,6 +95,15 @@ public static class Converters
     /// <summary>键盘选中项的底色。</summary>
     public static readonly IValueConverter ActiveBackground = new ActiveBackgroundConverter();
 
+    /// <summary>
+    /// 日志搜索命中行的底色。做成单例:写在行模板里的 <c>&lt;ui:MatchBackgroundConverter /&gt;</c>
+    /// 每画一行就 new 一个,五千行就是五千个一模一样的转换器。
+    /// </summary>
+    public static readonly IValueConverter MatchBackground = new MatchBackgroundConverter();
+
+    /// <summary>日志正文的前景色(stderr 红、stdout 终端前景色),单例的理由同上。</summary>
+    public static readonly IValueConverter LogLineForeground = new LogLineForegroundConverter();
+
     /// <summary>非空字符串为 true。</summary>
     public static readonly IValueConverter NotEmpty =
         new FuncValueConverter<string?, bool>(static v => !string.IsNullOrEmpty(v));

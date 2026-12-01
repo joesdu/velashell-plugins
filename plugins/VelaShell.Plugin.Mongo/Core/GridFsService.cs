@@ -401,12 +401,18 @@ internal sealed class GridFsService(MongoConnection connection, GridFsBucketInfo
     /// <summary><c>&lt;bucket&gt;.chunks</c>。</summary>
     public IMongoCollection<BsonDocument> Chunks => connection.Collection(Bucket.Database, Bucket.ChunksCollection);
 
+    /// <summary>
+    /// 驱动的桶对象按块大小缓存(库与桶名在这个服务上是定的)。每次操作 new 一个的话,驱动每次都要重新确认
+    /// files / chunks 上的索引(第一次写入前会查一遍 listIndexes)—— 批量上传一个文件夹时这是每个文件一次往返。
+    /// </summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, GridFSBucket> _drivers = new();
+
     private GridFSBucket Driver(int chunkSize = DefaultChunkSize) =>
-        new(connection.Database(Bucket.Database), new GridFSBucketOptions
+        _drivers.GetOrAdd(chunkSize, size => new GridFSBucket(connection.Database(Bucket.Database), new GridFSBucketOptions
         {
             BucketName = Bucket.Name,
-            ChunkSizeBytes = chunkSize
-        });
+            ChunkSizeBytes = size
+        }));
 
     // ── 读 ─────────────────────────────────────────────────────────────────
 

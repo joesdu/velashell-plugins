@@ -30,6 +30,9 @@ internal sealed class ProfilerTabViewModel : WorkspaceTab
     private bool _loaded;
     private bool _disposed;
     private bool _failureShown;
+    private string _opsError = "";
+    private string _slowError = "";
+    private string _statusError = "";
     private int _slowMs = 100;
     private double _sampleRate = 1;
     private bool _ownOpsOnly;
@@ -182,7 +185,8 @@ internal sealed class ProfilerTabViewModel : WorkspaceTab
         {
             if (SetProperty(ref field, value))
             {
-                _ = RefreshOpsAsync(CancellationToken.None);
+                // 与定时器走同一道闸:不然两次 $currentOp 并发,晚到的旧筛选结果会盖掉新的。
+                _ = RefreshOpsGatedAsync();
             }
         }
     }
@@ -285,6 +289,22 @@ internal sealed class ProfilerTabViewModel : WorkspaceTab
     /// <summary>有没有详情。</summary>
     public bool HasDetail => Detail is not null;
 
+    /// <summary>最近一次刷新失败的原因(顶部红条,与监控页一样);成功一次就清掉。</summary>
+    public string ErrorText
+    {
+        get;
+        private set
+        {
+            if (SetProperty(ref field, value))
+            {
+                RaisePropertyChanged(nameof(HasError));
+            }
+        }
+    } = "";
+
+    /// <summary>有错误条。</summary>
+    public bool HasError => ErrorText.Length > 0;
+
     /// <summary>慢查询列表为空时的说明(profiler 没开 / 近 24 小时没有 / 没权限)。</summary>
     public string SlowEmptyText
     {
@@ -331,9 +351,18 @@ internal sealed class ProfilerTabViewModel : WorkspaceTab
     /// <inheritdoc />
     public override async Task RefreshAsync()
     {
-        await LoadProfileStatusAsync(CancellationToken.None).ConfigureAwait(true);
-        await RefreshOpsAsync(CancellationToken.None).ConfigureAwait(true);
-        await LoadSlowAsync(CancellationToken.None).ConfigureAwait(true);
+        // 与定时器同一道闸:F5 / 清空之后的刷新不和定时那一轮并发。
+        await _tickGate.WaitAsync(CancellationToken.None).ConfigureAwait(true);
+        try
+        {
+            await LoadProfileStatusAsync(CancellationToken.None).ConfigureAwait(true);
+            await RefreshOpsAsync(CancellationToken.None).ConfigureAwait(true);
+            await LoadSlowAsync(CancellationToken.None).ConfigureAwait(true);
+        }
+        finally
+        {
+            _ = _tickGate.Release();
+        }
     }
 
     /// <inheritdoc />
@@ -385,14 +414,53 @@ internal sealed class ProfilerTabViewModel : WorkspaceTab
         }
     }
 
-    private void Fail(Exception ex)
+    /// <summary>
+    /// 一处刷新失败:原因进顶部红条(一直挂着,直到那一处成功一次);提示只在"从好到坏"时弹一次,
+    /// 免得每 2 秒弹一条 —— 但恢复之后再坏要重新提醒。
+    /// </summary>
+    private void Fail(ref string slot, Exception ex)
     {
+        slot = Loc.Format("Common_Failed", MongoConnector.Describe(ex));
+        UpdateError();
         if (_failureShown)
         {
             return;
         }
         _failureShown = true;
-        Workspace.Toast(new() { Title = Loc.Format("Common_Failed", MongoConnector.Describe(ex)), Kind = ToastKind.Error });
+        Workspace.Toast(new() { Title = slot, Kind = ToastKind.Error });
+    }
+
+    /// <summary>一处刷新成功:清掉它那条原因;全好了才允许下一次失败再弹提示。</summary>
+    private void Succeed(ref string slot)
+    {
+        slot = "";
+        UpdateError();
+    }
+
+    private void UpdateError()
+    {
+        ErrorText = _opsError.Length > 0 ? _opsError : _slowError.Length > 0 ? _slowError : _statusError;
+        if (ErrorText.Length == 0)
+        {
+            _failureShown = false;
+        }
+    }
+
+    /// <summary>不在定时器里的刷新(勾选「仅 &gt; 1 s」、终止之后):等定时器那一轮做完再来,不并发。</summary>
+    private async Task RefreshOpsGatedAsync()
+    {
+        await _tickGate.WaitAsync(CancellationToken.None).ConfigureAwait(true);
+        try
+        {
+            if (!_disposed)
+            {
+                await RefreshOpsAsync(CancellationToken.None).ConfigureAwait(true);
+            }
+        }
+        finally
+        {
+            _ = _tickGate.Release();
+        }
     }
 
     /// <summary>
@@ -414,10 +482,11 @@ internal sealed class ProfilerTabViewModel : WorkspaceTab
             BsonDocument r = await Workspace.Connection.RunCommandAsync(Database, Tagged(new BsonDocument("profile", -1)), token)
                 .ConfigureAwait(true);
             ApplyStatus(r);
+            Succeed(ref _statusError);
         }
         catch (Exception ex) when (ex is MongoException or TimeoutException)
         {
-            Fail(ex);
+            Fail(ref _statusError, ex);
         }
         UpdateStatus();
     }
@@ -583,25 +652,66 @@ internal sealed class ProfilerTabViewModel : WorkspaceTab
         }
         catch (Exception ex) when (ex is MongoException or TimeoutException)
         {
-            Fail(ex);
+            if (!_disposed)
+            {
+                // 列表已经不代表服务器的现状:清掉,免得有人对着过期的 opid 点「终止」。
+                Ops.Clear();
+                ActiveCount = 0;
+                Fail(ref _opsError, ex);
+            }
             return;
         }
         if (token.IsCancellationRequested || _disposed)
         {
             return;
         }
+        Succeed(ref _opsError);
         double longest = ops.Select(Seconds).DefaultIfEmpty(0).Max();
-        var rows = ops
+        List<ProfilerOpRow> rows = [.. ops
             .OrderByDescending(Seconds)
-            .Select(op => ToRow(op, Math.Max(longest, 1)))
-            .ToList();
-        Ops.Clear();
-        foreach (ProfilerOpRow row in rows)
-        {
-            Ops.Add(row);
-        }
+            .Select(op => ToRow(op, Math.Max(longest, 1)))];
+        SyncOps(Ops, rows);
         ActiveCount = rows.Count;
         RaisePropertyChanged(nameof(OpsHeader));
+    }
+
+    /// <summary>
+    /// 按 opid 原地同步:还在的行就地更新(同一个对象,滚动位置与悬停不动),没了的删掉,新来的插到该在的位置。
+    /// 顺序照新一轮(按已运行时长倒序)排,只在顺序真的变了时挪动。
+    /// </summary>
+    internal static void SyncOps(ObservableCollection<ProfilerOpRow> target, IReadOnlyList<ProfilerOpRow> fresh)
+    {
+        var wanted = new HashSet<string>(fresh.Select(static r => r.OpIdText), StringComparer.Ordinal);
+        for (int i = target.Count - 1; i >= 0; i--)
+        {
+            if (!wanted.Contains(target[i].OpIdText))
+            {
+                target.RemoveAt(i);
+            }
+        }
+        for (int i = 0; i < fresh.Count; i++)
+        {
+            ProfilerOpRow row = fresh[i];
+            int at = -1;
+            for (int j = i; j < target.Count; j++)
+            {
+                if (target[j].OpIdText == row.OpIdText)
+                {
+                    at = j;
+                    break;
+                }
+            }
+            if (at < 0)
+            {
+                target.Insert(i, row);
+                continue;
+            }
+            target[at].Update(row);
+            if (at != i)
+            {
+                target.Move(at, i);
+            }
+        }
     }
 
     private static double Seconds(BsonDocument op) =>
@@ -728,7 +838,7 @@ internal sealed class ProfilerTabViewModel : WorkspaceTab
         {
             Workspace.Toast(new() { Title = Loc.Format("Common_Failed", MongoConnector.Describe(ex)), Kind = ToastKind.Error });
         }
-        await RefreshOpsAsync(CancellationToken.None).ConfigureAwait(true);
+        await RefreshOpsGatedAsync().ConfigureAwait(true);
     }
 
     // ── 慢查询 ────────────────────────────────────────────────────────────
@@ -770,13 +880,17 @@ internal sealed class ProfilerTabViewModel : WorkspaceTab
         }
         catch (Exception ex) when (ex is MongoException or TimeoutException)
         {
-            Fail(ex);
+            if (!_disposed)
+            {
+                Fail(ref _slowError, ex);
+            }
             return;
         }
         if (token.IsCancellationRequested || _disposed)
         {
             return;
         }
+        Succeed(ref _slowError);
         ProfileCount = count;
         RaisePropertyChanged(nameof(ProfileCount));
         List<ProfileEntry> entries = [.. docs.Select(ProfileEntry.Parse).Where(static e => !e.IsDiagnostic)];
@@ -799,7 +913,14 @@ internal sealed class ProfilerTabViewModel : WorkspaceTab
             RaisePropertyChanged(nameof(SelectedEntry));
             if (again is not null && EntryMode)
             {
-                ShowDetail(again.Group, again.Entry);
+                if (Detail is { } current && SameSample(current.Sample, again.Entry))
+                {
+                    current.UpdateGroup(again.Group);
+                }
+                else
+                {
+                    ShowDetail(again.Group, again.Entry);
+                }
             }
         }
 
@@ -830,13 +951,25 @@ internal sealed class ProfilerTabViewModel : WorkspaceTab
             Shapes.Add(g);
         }
         ProfilerShapeRow? select = (keep is null ? null : Shapes.FirstOrDefault(s => s.Shape.Key == keep)) ?? Shapes.FirstOrDefault();
-        _selectedShape = null;
-        SelectedShape = select;
-        if (select is null)
+        _selectedShape = select;
+        RaisePropertyChanged(nameof(SelectedShape));
+        if (select is null || !ShapeMode)
         {
-            RaisePropertyChanged(nameof(SelectedShape));
+            // 逐条模式下详情跟着逐条那边的选中项走(LoadSlowAsync 里处理),这里不碰。
+            return;
         }
+        // 每 30 秒重读一次:选中的还是同一个形状、最近一次样本也没变,就只刷新统计 ——
+        // 整个详情重建会闪一下、丢掉滚动位置与文字选择,还要再查一次 listIndexes。
+        if (Detail is { } current && current.Group.Shape.Key == select.Shape.Key && SameSample(current.Sample, select.Latest))
+        {
+            current.UpdateGroup(select);
+            return;
+        }
+        ShowDetail(select, select.Latest);
     }
+
+    private static bool SameSample(ProfileEntry a, ProfileEntry b) =>
+        a.Time == b.Time && string.Equals(a.Shape.Key, b.Shape.Key, StringComparison.Ordinal);
 
     private void ShowDetail(ProfilerShapeRow group, ProfileEntry sample)
     {
@@ -855,7 +988,17 @@ internal sealed class ProfilerTabViewModel : WorkspaceTab
         {
             return;
         }
-        IReadOnlyList<BsonDocument> indexes = await Workspace.Connection.ListIndexesAsync(Database, detail.Collection).ConfigureAwait(true);
+        IReadOnlyList<BsonDocument> indexes;
+        try
+        {
+            indexes = await Workspace.Connection.ListIndexesAsync(Database, detail.Collection).ConfigureAwait(true);
+        }
+        catch (Exception ex) when (ex is MongoException or TimeoutException)
+        {
+            // 只是"已有索引"的提示查不到:建议照常给,不打扰(发后不管的任务,异常不能漏成未观察的)。
+            Workspace.Log.Info($"listIndexes for {Database}.{detail.Collection} failed: {ex.Message}");
+            return;
+        }
         BsonDocument? hit = indexes.FirstOrDefault(i => i.GetValue("key", BsonNull.Value) is BsonDocument key && advice.CoveredBy(key));
         if (hit is not null && ReferenceEquals(detail, Detail))
         {
@@ -872,7 +1015,16 @@ internal sealed class ProfilerTabViewModel : WorkspaceTab
             return;
         }
         string ns = $"{Database}.{detail.Collection}";
-        long? docs = await Workspace.Connection.EstimatedCountAsync(Database, detail.Collection).ConfigureAwait(true);
+        long? docs = null;
+        try
+        {
+            docs = await Workspace.Connection.EstimatedCountAsync(Database, detail.Collection).ConfigureAwait(true);
+        }
+        catch (Exception ex) when (ex is MongoException or TimeoutException)
+        {
+            // 文档数只是确认框里的参考信息:取不到就写「—」,照常让人确认。
+            Workspace.Log.Info($"Estimated count for {ns} failed: {ex.Message}");
+        }
         if (!await Workspace.ConfirmAsync(new()
         {
             Title = Loc["Prof_CreateIndexTitle"],

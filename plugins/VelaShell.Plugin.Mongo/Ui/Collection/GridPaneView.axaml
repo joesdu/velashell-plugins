@@ -133,7 +133,9 @@
                     <TextBlock Classes="mono small muted num" Text="{Binding NumberText}" />
                   </StackPanel>
                 </Border>
-                <ItemsControl Classes="cells" ItemsSource="{Binding Cells}">
+                <!-- 水平虚拟化:只给视口里的那几列建单元格,两边各一段空白顶住视口外的列宽(行宽与列头一致)。 -->
+                <Border Width="{Binding LeadWidth}" />
+                <ItemsControl Classes="cells" ItemsSource="{Binding VisibleCells}">
                   <ItemsControl.ItemsPanel>
                     <ItemsPanelTemplate>
                       <StackPanel Orientation="Horizontal" />
@@ -158,6 +160,7 @@
                     </DataTemplate>
                   </ItemsControl.ItemTemplate>
                 </ItemsControl>
+                <Border Width="{Binding TrailWidth}" />
               </StackPanel>
             </Border>
           </DataTemplate>

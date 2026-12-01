@@ -75,8 +75,21 @@ internal sealed class ProfilerDetail : ObservableObject
         StatementHeight = (lines * 14) + 12;
     }
 
-    /// <summary>所属形状。</summary>
-    public ProfilerShapeRow Group { get; }
+    /// <summary>所属形状(定时重读后换成新一轮统计的那一个,见 <see cref="UpdateGroup" />)。</summary>
+    public ProfilerShapeRow Group { get; private set; }
+
+    /// <summary>
+    /// 同一形状、同一条样本的新一轮统计:只改标题与次数 / 占比,不重建详情
+    /// (重建会闪、丢滚动与选择,还要再查一次已有索引)。
+    /// </summary>
+    public void UpdateGroup(ProfilerShapeRow group)
+    {
+        Group = group;
+        Title = $"{group.Title} · {ProfilerFormat.PlanText(group.Plan, Sample.PlanSummary)}";
+        Subtitle = Loc.Format("Prof_DetailCount", BsonText.Grouped(group.Count),
+            (group.Share * 100).ToString("0", CultureInfo.InvariantCulture) + "%");
+        RaisePropertiesChanged(nameof(Group), nameof(Title), nameof(Subtitle));
+    }
 
     /// <summary>文案(详情模板里的标签 <c>{Binding Loc[...]}</c>)。</summary>
     public Loc Loc { get; }
@@ -88,10 +101,10 @@ internal sealed class ProfilerDetail : ObservableObject
     public string Collection => Group.Shape.Collection;
 
     /// <summary>标题(<c>orders.find · COLLSCAN</c>)。</summary>
-    public string Title { get; }
+    public string Title { get; private set; }
 
     /// <summary>副标题(<c>1,204 次 · 占慢查询总耗时 71%</c>)。</summary>
-    public string Subtitle { get; }
+    public string Subtitle { get; private set; }
 
     /// <summary>「最近一次样本 · 21:08:44」。</summary>
     public string SampleHeader { get; }

@@ -42,7 +42,7 @@ internal sealed class UsersTabViewModel : WorkspaceTab
         Title = workspace.Loc["Tree_Users"];
         NewUserCommand = new(StartNewUser);
         NewRoleCommand = new(StartNewRole);
-        ResetPasswordCommand = new(ResetPassword, () => !_showRoles && UserEditor is { IsNew: false });
+        ResetPasswordCommand = new(ResetPasswordAsync, () => !_showRoles && UserEditor is { IsNew: false });
         DeleteCommand = new(DeleteAsync, () => _showRoles ? _selectedRole is not null : _selectedUser is not null);
     }
 
@@ -250,7 +250,7 @@ internal sealed class UsersTabViewModel : WorkspaceTab
     public RelayCommand NewRoleCommand { get; }
 
     /// <summary>重置密码。</summary>
-    public RelayCommand ResetPasswordCommand { get; }
+    public AsyncCommand ResetPasswordCommand { get; }
 
     /// <summary>删除(用户模式删用户,角色模式删角色)。</summary>
     public AsyncCommand DeleteCommand { get; }
@@ -1005,9 +1005,14 @@ internal sealed class UsersTabViewModel : WorkspaceTab
         await ReloadAsync(keepDrafts: true, selectRoleId: "").ConfigureAwait(true);
     }
 
-    private void ResetPassword()
+    private async Task ResetPasswordAsync()
     {
         if (UserEditor?.User is not { } user)
+        {
+            return;
+        }
+        // 改的是这条连接自己登录用的账号:先把后果讲清楚(在弹重置框之前问,免得两个对话框叠着)。
+        if (IsSelf(user) && !await ConfirmSelfPasswordAsync(user, null).ConfigureAwait(true))
         {
             return;
         }
@@ -1035,7 +1040,14 @@ internal sealed class UsersTabViewModel : WorkspaceTab
         {
             return;
         }
-        if (!await Workspace.ConfirmAsync(new()
+        if (IsSelf(user))
+        {
+            if (!await ConfirmSelfPasswordAsync(user, Workspace.Guard.ConfirmWrites ? user.Name : null).ConfigureAwait(true))
+            {
+                return;
+            }
+        }
+        else if (!await Workspace.ConfirmAsync(new()
         {
             Title = Loc.Format("Users_RotateTitle", user.Name),
             Message = Loc.Format("Users_RotateBody", $"{user.Name}@{user.Db}"),
@@ -1083,11 +1095,59 @@ internal sealed class UsersTabViewModel : WorkspaceTab
             return false;
         }
         Workspace.Toast(new() { Title = Loc.Format("Users_PasswordChanged", $"{user.Name}@{user.Db}"), Kind = ToastKind.Success });
+        if (IsSelf(user))
+        {
+            await UpdateSavedPasswordAsync(user, password).ConfigureAwait(true);
+        }
         if (_userDrafts.TryGetValue(user.Id, out UserEditorViewModel? draft) && !draft.IsModified)
         {
             await RefreshUserAsync(draft).ConfigureAwait(true);
         }
         return true;
+    }
+
+    /// <summary>改当前连接自己登录用的账号的密码之前:连接池新开的连接与重连会被拒,要明说。</summary>
+    private Task<bool> ConfirmSelfPasswordAsync(MongoUser user, string? typeToConfirm) => Workspace.ConfirmAsync(new()
+    {
+        Title = Loc["Users_SelfPasswordTitle"],
+        Message = Loc.Format("Users_SelfPasswordBody", $"{user.Name}@{user.Db}"),
+        ConfirmLabel = Loc["Users_SelfPasswordContinue"],
+        IconKey = "Mongo.triangle-alert",
+        Danger = true,
+        TypeToConfirm = typeToConfirm
+    });
+
+    /// <summary>
+    /// 当前连接自己的账号改了密码:宿主密钥库里这条连接保存的口令跟着换(与连接对话框保存时同一条路径
+    /// <see cref="MongoProfileStore.SaveAsync" />),否则下次连接 / 重连就拿旧口令去认证。
+    /// 只在这条连接本来就存了口令、且用户名对得上时才写 —— 没存口令的连接不替用户存。
+    /// </summary>
+    private async Task UpdateSavedPasswordAsync(MongoUser user, string password)
+    {
+        if (Workspace is not MongoSession session)
+        {
+            return;
+        }
+        MongoProfile profile = session.Entry.Profile;
+        if (!string.Equals(profile.Username, user.Name, StringComparison.Ordinal))
+        {
+            return;
+        }
+        try
+        {
+            string stored = await session.Shell.Profiles.GetPasswordAsync(profile.Id).ConfigureAwait(true);
+            if (stored.Length == 0)
+            {
+                return;
+            }
+            await session.Shell.Profiles.SaveAsync(profile, password).ConfigureAwait(true);
+            Workspace.Toast(new() { Title = Loc["Users_SavedPasswordUpdated"], Kind = ToastKind.Info, Duration = TimeSpan.FromSeconds(8) });
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Workspace.Log.Error("Updating the saved password failed.", ex);
+            Workspace.Toast(new() { Title = Loc.Format("Users_SavedPasswordFailed", ex.Message), Kind = ToastKind.Warning, Duration = TimeSpan.FromSeconds(10) });
+        }
     }
 
     /// <inheritdoc />

@@ -129,22 +129,26 @@ public class InspectionTests
     // ── system df ─────────────────────────────────────────────────
 
     [TestMethod]
-    public void Reclaimable_CountsEveryUnusedImageNotJustTheDanglingOnes()
+    public void Reclaimable_CountsEveryUnusedImageWithoutDoubleCountingSharedLayers()
     {
         var usage = new DiskUsage
         {
             Images =
             [
-                new() { Id = "sha256:a", Size = 100, Containers = 1, RepoTags = ["app:1"] },
-                new() { Id = "sha256:b", Size = 250, Containers = 0, RepoTags = ["old:1"] },
-                new() { Id = "sha256:c", Size = 50, Containers = 0, RepoTags = ["<none>:<none>"] }
-            ]
+                new() { Id = "sha256:a", Size = 100, SharedSize = 0, Containers = 1, RepoTags = ["app:1"] },
+                // b 与 c 共享一层 40 字节的基础层:磁盘上它只占一份。
+                new() { Id = "sha256:b", Size = 250, SharedSize = 40, Containers = 0, RepoTags = ["old:1"] },
+                new() { Id = "sha256:c", Size = 50, SharedSize = 40, Containers = 0, RepoTags = ["<none>:<none>"] }
+            ],
+            // 去重后的层总量:a 独占 100 + b 独占 210 + c 独占 10 + 共享 40。
+            LayersSize = 360
         };
 
         ReclaimBreakdown reclaim = DiskMath.Reclaimable(usage);
 
-        // 只算悬空的那 50 会把可回收量报少五倍 —— prune -a 会把 old:1 也删掉。
-        Assert.AreEqual(300, reclaim.Images);
+        // 只算悬空的那 10 会把可回收量报少一大截 —— prune -a 会把 old:1 也删掉;
+        // 而把 b、c 的 Size 直接相加(300)又会把共享层算两遍。CLI 口径:360 − 100 = 260。
+        Assert.AreEqual(260, reclaim.Images);
         Assert.AreEqual(2, reclaim.UnusedImages);
     }
 

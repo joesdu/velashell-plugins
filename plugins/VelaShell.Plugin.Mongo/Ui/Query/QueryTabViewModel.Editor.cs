@@ -432,13 +432,19 @@ internal sealed partial class QueryTabViewModel
         return items;
     }
 
-    private IEnumerable<CompletionItem> StageSnippets(string? chipsTitle, IReadOnlyList<string> chips) =>
-    [
-        WithChips(Snippet(Loc["Query_SnipSortDesc"], "$sort: { |: -1 }", Loc["Query_SnipSortDescHint"], "{ $sort: { <字段>: -1 } }"), chipsTitle, chips),
-        WithChips(Snippet(Loc["Query_SnipMatchEq"], "$match: { |: \"\" }", Loc["Query_SnipMatchEqHint"], "{ $match: { <字段>: <值> } }"), chipsTitle, chips),
-        WithChips(Snippet(Loc["Query_SnipGroupCount"], "$group: { _id: \"$|\", count: { $sum: 1 } }", Loc["Query_SnipGroupCountHint"],
-            "{ $group: { _id: \"$<字段>\", count: { $sum: 1 } } }"), chipsTitle, chips)
-    ];
+    private IEnumerable<CompletionItem> StageSnippets(string? chipsTitle, IReadOnlyList<string> chips)
+    {
+        // 详情栏里的占位符跟界面语言走(<字段> / <field>),与阶段词汇表的写法一致。
+        string field = Loc["Query_SnipField"];
+        string value = Loc["Query_SnipValue"];
+        return
+        [
+            WithChips(Snippet(Loc["Query_SnipSortDesc"], "$sort: { |: -1 }", Loc["Query_SnipSortDescHint"], $"{{ $sort: {{ {field}: -1 }} }}"), chipsTitle, chips),
+            WithChips(Snippet(Loc["Query_SnipMatchEq"], "$match: { |: \"\" }", Loc["Query_SnipMatchEqHint"], $"{{ $match: {{ {field}: {value} }} }}"), chipsTitle, chips),
+            WithChips(Snippet(Loc["Query_SnipGroupCount"], "$group: { _id: \"$|\", count: { $sum: 1 } }", Loc["Query_SnipGroupCountHint"],
+                $"{{ $group: {{ _id: \"${field}\", count: {{ $sum: 1 }} }} }}"), chipsTitle, chips)
+        ];
+    }
 
     private IEnumerable<CompletionItem> OptionItems(CompletionContext context)
     {

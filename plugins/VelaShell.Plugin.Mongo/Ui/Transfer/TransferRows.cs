@@ -63,6 +63,7 @@ internal sealed class TransferObjectRow : ObservableObject
     private readonly Action _changed;
     private XferOption _action;
     private long _done;
+    private int _doneDirty;
 
     /// <summary>构造。</summary>
     public TransferObjectRow(string name, XferObjectKind kind, CollectionInfo? info, IReadOnlyList<XferOption> actions, Loc loc, Action changed)
@@ -214,11 +215,23 @@ internal sealed class TransferObjectRow : ObservableObject
         }
     }
 
-    /// <summary>加一批(线程池线程上调)。</summary>
+    /// <summary>
+    /// 加一批(线程池线程上调)。只记数、不通知 —— 每批三次 <c>Dispatcher.Post</c> 在小批次高吞吐时会把 UI 队列塞满;
+    /// 向导自己的 500 ms 节拍调 <see cref="FlushProgress" /> 统一刷新。
+    /// </summary>
     public void Add(long count)
     {
         _ = Interlocked.Add(ref _done, count);
-        RaisePropertiesChanged(nameof(Done), nameof(CountText), nameof(Fraction));
+        _ = Interlocked.Exchange(ref _doneDirty, 1);
+    }
+
+    /// <summary>上次刷新以来有新进度就通知一次(UI 线程上的节拍调)。</summary>
+    public void FlushProgress()
+    {
+        if (Interlocked.Exchange(ref _doneDirty, 0) == 1)
+        {
+            RaisePropertiesChanged(nameof(Done), nameof(CountText), nameof(Fraction));
+        }
     }
 
     /// <summary>进度 0–1。</summary>

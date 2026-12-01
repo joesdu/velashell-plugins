@@ -678,6 +678,12 @@ internal sealed partial class GridFsTabViewModel : WorkspaceTab
         _transferTicker.Stop();
         _transferCts?.Cancel();
         _thumbCts?.Cancel();
+        _disposed = true;
+        foreach (GridFsEntry entry in _listed)
+        {
+            entry.Thumbnail = null;
+        }
+        _thumbnails.Dispose();
         Details.Dispose();
         base.Dispose();
     }

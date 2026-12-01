@@ -242,6 +242,10 @@ public sealed partial class Loc
         ("Query_SnipMatchEqHint", "Keep documents whose field equals a value.", "保留字段等于某个值的文档。"),
         ("Query_SnipGroupCount", "$group count…", "$group 计数…"),
         ("Query_SnipGroupCountHint", "Count documents per value of a field.", "按字段取值分组计数。"),
+        ("Query_SnipField", "<field>", "<字段>"),
+        ("Query_SnipValue", "<value>", "<值>"),
+        ("Query_CodeTunnelNote", "VelaShell reaches this server through an SSH jump host; the address below is the real target, so this code must reach it directly (or through its own tunnel).",
+            "VelaShell 经 SSH 跳板连接这台服务器;下面是跳板后面的真实地址,运行这段代码的机器要能直接到达它(或自己建隧道)。"),
 
         // ── 右侧面板 ──
         ("Query_HelperFields", "Fields", "字段"),

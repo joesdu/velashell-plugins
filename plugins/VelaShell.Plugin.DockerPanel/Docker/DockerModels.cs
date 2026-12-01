@@ -25,7 +25,16 @@ public static class DockerJson
         NumberHandling = JsonNumberHandling.AllowReadingFromString
     };
 
-    private static readonly JsonSerializerOptions HumanJson = new() { WriteIndented = true };
+    /// <summary>
+    /// 只给人看的缩进 JSON。用宽松转义:默认编码器会把中文写成 <c>\uXXXX</c>、
+    /// 把 <c>&amp;</c> <c>+</c> <c>&lt;</c> 也转义掉 —— 那是为嵌进 HTML 准备的,
+    /// 而这里的输出只进只读文本框,永远不会被当成标记解析。
+    /// </summary>
+    private static readonly JsonSerializerOptions HumanJson = new()
+    {
+        WriteIndented = true,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
 
     /// <summary>把一段 JSON 反序列化成 <typeparamref name="T" />;失败返回 <see langword="null" />。</summary>
     /// <remarks>
@@ -296,6 +305,12 @@ public sealed record ContainerConfig
 
     /// <summary>用户。</summary>
     public string? User { get; init; }
+
+    /// <summary>
+    /// 有没有分配 TTY。决定日志与 attach 流是裸字节还是 8 字节多路复用帧 ——
+    /// 这是容器**创建时**定下的属性,与它现在跑没跑无关。
+    /// </summary>
+    public bool Tty { get; init; }
 
     /// <summary>标签。</summary>
     public Dictionary<string, string>? Labels { get; init; }
@@ -992,7 +1007,7 @@ public sealed record ContainerStats
     /// <para>
     /// 不扣缓存的话,一个只是读过大文件的容器会显示成"内存快满了" ——
     /// <c>docker stats</c> 自己也是这么扣的。cgroup v2 的字段叫 <c>inactive_file</c>,
-    /// v1 叫 <c>cache</c>;两个都试,取到哪个算哪个。
+    /// v1 叫 <c>total_inactive_file</c>(更老的内核只有 <c>cache</c>);按这个顺序试,取到哪个算哪个。
     /// </para>
     /// </summary>
     public ulong MemoryUsed
@@ -1006,7 +1021,14 @@ public sealed record ContainerStats
             ulong cache = 0;
             if (MemoryStats.Stats is { } stats)
             {
-                if (stats.TryGetValue("inactive_file", out ulong inactive))
+                // 与 docker CLI 的 calculateMemUsageUnixNoCache 同一顺序:
+                // v1 先认 total_inactive_file(层级合计),v2 认 inactive_file,
+                // 都没有才退回 v1 的 cache(老内核上 total_inactive_file 不存在)。
+                if (stats.TryGetValue("total_inactive_file", out ulong totalInactive))
+                {
+                    cache = totalInactive;
+                }
+                else if (stats.TryGetValue("inactive_file", out ulong inactive))
                 {
                     cache = inactive;
                 }

@@ -51,6 +51,8 @@ public sealed class RegistryAuthProvider(IRemoteFsApi remoteFs, DockerEndpoint e
     /// <remarks>
     /// 规则与 Docker 自己一致:第一段里带 <c>.</c> 或 <c>:</c> 或等于 <c>localhost</c>
     /// 才算仓库主机,否则整串都是 Docker Hub 上的仓库名。
+    /// 显式写出的 <c>docker.io</c> / <c>index.docker.io</c> / <c>registry-1.docker.io</c>
+    /// 也是 Docker Hub —— config.json 里它们统一记在 <see cref="DockerHub" /> 这个键下。
     /// </remarks>
     public static string ResolveRegistry(string imageReference)
     {
@@ -64,7 +66,71 @@ public sealed class RegistryAuthProvider(IRemoteFsApi remoteFs, DockerEndpoint e
         bool isHost = first.Contains('.', StringComparison.Ordinal)
                       || first.Contains(':', StringComparison.Ordinal)
                       || first == "localhost";
-        return isHost ? first : DockerHub;
+        return !isHost || IsDockerHubHost(first) ? DockerHub : first;
+    }
+
+    /// <summary>
+    /// 把 config.json 里的键或仓库地址归一成主机名,口径同 Docker CLI 的
+    /// <c>ConvertToHostname</c>:去掉 <c>http://</c> / <c>https://</c>,截到第一个 <c>/</c>。
+    /// Docker Hub 的几个别名统一归成 <c>docker.io</c>。
+    /// </summary>
+    /// <remarks>
+    /// 不归一的话,<c>docker login ghcr.io</c> 之外的写法(老版本 CLI 存的
+    /// <c>https://ghcr.io</c>、手写的 <c>https://registry.example.com/v2/</c>)
+    /// 一律匹配不上,表现为"命令行能拉、面板说没有凭据"。
+    /// </remarks>
+    internal static string NormalizeRegistryHost(string registry)
+    {
+        string host = registry.Trim();
+        if (host.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+        {
+            host = host["http://".Length..];
+        }
+        else if (host.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            host = host["https://".Length..];
+        }
+        int slash = host.IndexOf('/');
+        if (slash >= 0)
+        {
+            host = host[..slash];
+        }
+        host = host.ToLowerInvariant();
+        return IsDockerHubHost(host) ? "docker.io" : host;
+    }
+
+    private static bool IsDockerHubHost(string host) =>
+        host.Equals("docker.io", StringComparison.OrdinalIgnoreCase)
+        || host.Equals("index.docker.io", StringComparison.OrdinalIgnoreCase)
+        || host.Equals("registry-1.docker.io", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 在 config.json 的某张表里找这个仓库:先按原键精确找,再按归一后的主机名找
+    /// (与 Docker CLI 的 <c>GetAuthConfig</c> 同一顺序)。
+    /// </summary>
+    internal static bool TryFindRegistryEntry<T>(Dictionary<string, T>? map, string registry,
+        [System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out T value)
+    {
+        value = default;
+        if (map is null)
+        {
+            return false;
+        }
+        if (map.TryGetValue(registry, out value!))
+        {
+            return true;
+        }
+        string wanted = NormalizeRegistryHost(registry);
+        foreach ((string key, T candidate) in map)
+        {
+            if (NormalizeRegistryHost(key) == wanted)
+            {
+                value = candidate;
+                return true;
+            }
+        }
+        value = default;
+        return false;
     }
 
     /// <summary>查这个镜像所属仓库的登录状态(给表单显示用,不返回凭据本身)。</summary>
@@ -77,14 +143,14 @@ public sealed class RegistryAuthProvider(IRemoteFsApi remoteFs, DockerEndpoint e
             return new(registry, registry == DockerHub ? RegistryAuthState.NotRequired : RegistryAuthState.Missing,
                 "远端没有 ~/.docker/config.json —— 公开仓库不受影响。");
         }
-        if (config.CredHelpers?.ContainsKey(registry) == true ||
-            (!string.IsNullOrEmpty(config.CredsStore) && config.Auths?.ContainsKey(registry) == true &&
-             string.IsNullOrEmpty(config.Auths[registry].Auth)))
+        bool hasEntry = TryFindRegistryEntry(config.Auths, registry, out DockerAuthEntry? entry);
+        if (TryFindRegistryEntry(config.CredHelpers, registry, out _) ||
+            (!string.IsNullOrEmpty(config.CredsStore) && hasEntry && string.IsNullOrEmpty(entry!.Auth)))
         {
             return new(registry, RegistryAuthState.HelperOnly,
                 "凭据由 credential helper 保管,面板读不到。私有镜像请在终端里 docker pull。");
         }
-        if (config.Auths?.TryGetValue(registry, out DockerAuthEntry? entry) == true && !string.IsNullOrEmpty(entry.Auth))
+        if (hasEntry && !string.IsNullOrEmpty(entry!.Auth))
         {
             return new(registry, RegistryAuthState.Available, "凭据来自远端 ~/.docker/config.json");
         }
@@ -100,10 +166,16 @@ public sealed class RegistryAuthProvider(IRemoteFsApi remoteFs, DockerEndpoint e
     {
         string registry = ResolveRegistry(imageReference);
         DockerConfigFile? config = await ReadConfigAsync(cancellationToken).ConfigureAwait(false);
-        if (config?.Auths is null || !config.Auths.TryGetValue(registry, out DockerAuthEntry? entry))
+        if (config is null || !TryFindRegistryEntry(config.Auths, registry, out DockerAuthEntry? entry))
         {
             return null;
         }
+        return BuildAuthHeader(entry, registry);
+    }
+
+    /// <summary>由一条 config.json 凭据项造 <c>X-Registry-Auth</c> 的值;凭据不全返回 null。</summary>
+    internal static string? BuildAuthHeader(DockerAuthEntry entry, string registry)
+    {
         string? username = entry.Username;
         string? password = entry.Password;
         if (!string.IsNullOrEmpty(entry.Auth))
@@ -136,8 +208,10 @@ public sealed class RegistryAuthProvider(IRemoteFsApi remoteFs, DockerEndpoint e
         }, DockerJson.Options);
         // Docker 要的是 base64url(RFC 4648 §5)—— 用标准 base64 的话,
         // 带 + 或 / 的凭据会在头里被截断,表现为一个莫名其妙的 401。
+        // 但**补齐的 = 必须留着**:daemon 用 Go 的 base64.URLEncoding(带填充)解码,
+        // 去掉 = 之后,长度不是 3 的倍数的那三分之二凭据会解出 "unexpected EOF"。
         return Convert.ToBase64String(Encoding.UTF8.GetBytes(json))
-                      .Replace('+', '-').Replace('/', '_').TrimEnd('=');
+                      .Replace('+', '-').Replace('/', '_');
     }
 
     private async Task<DockerConfigFile?> ReadConfigAsync(CancellationToken cancellationToken)

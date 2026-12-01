@@ -572,9 +572,14 @@ public sealed class CodeEditor : UserControl
         var cts = new CancellationTokenSource();
         _completionRequest = cts;
         CompletionSet? set;
+        // 记下发请求那一刻的文档版本与光标:补全是异步算的,回来时文本或光标已经变了,
+        // 这份候选的替换起点就对不上了(严重时算出负长度,GetText 抛出没人接的异常)。
+        AvaloniaEdit.Document.TextDocument document = Editor.Document;
+        AvaloniaEdit.Document.ITextSourceVersion? version = document.Version;
+        int caret = Editor.CaretOffset;
         try
         {
-            set = await provider(new CompletionRequest(Editor.Text, Editor.CaretOffset, explicitRequest)).ConfigureAwait(true);
+            set = await provider(new CompletionRequest(Editor.Text, caret, explicitRequest)).ConfigureAwait(true);
         }
         catch (Exception)
         {
@@ -584,9 +589,15 @@ public sealed class CodeEditor : UserControl
         {
             return;
         }
-        int prefixLength = Math.Max(0, Editor.CaretOffset - set.ReplaceOffset);
-        string prefix = Editor.Document.GetText(Math.Clamp(set.ReplaceOffset, 0, Editor.Document.TextLength),
-            Math.Min(prefixLength, Editor.Document.TextLength - set.ReplaceOffset));
+        if (!ReferenceEquals(Editor.Document, document) || Editor.CaretOffset != caret
+            || version is not null && (document.Version is not { } now || !version.BelongsToSameDocumentAs(now) || version.CompareAge(now) != 0))
+        {
+            return;
+        }
+        int textLength = document.TextLength;
+        int replaceOffset = Math.Clamp(set.ReplaceOffset, 0, textLength);
+        int prefixLength = Math.Clamp(caret - replaceOffset, 0, textLength - replaceOffset);
+        string prefix = document.GetText(replaceOffset, prefixLength);
         var session = new CompletionSession(set) { InitialPrefix = prefix };
         if (prefix.Length > 0 && !session.Filter(prefix))
         {

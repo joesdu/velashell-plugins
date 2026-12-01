@@ -234,16 +234,34 @@ internal sealed class ShellExecutor(MongoConnection connection, IShellGuard guar
                         BsonString s => new BsonDocument(s.Value, 1),
                         _ => throw new ShellExecutionException(loc.Format("Query_ErrNeedsDocument", method.Name))
                     };
-                    if (body.ElementCount > 0 && ShellParser.WriteCommands.Contains(body.GetElement(0).Name))
+                    if (ShellParser.IsWriteCommand(body))
                     {
+                        // 与 db.dropDatabase() / db.c.drop() / db.c.dropIndex() 同一套护栏:runCommand 不是绕过它们的后门。
+                        BsonElement head = body.GetElement(0);
+                        bool dropDatabase = head.Name.Equals("dropDatabase", StringComparison.OrdinalIgnoreCase);
+                        if (dropDatabase && guard.DisableDropDatabase)
+                        {
+                            throw new ShellExecutionException(loc["Query_ErrDropDatabaseDisabled"]);
+                        }
                         if (!guard.EnsureWritable(target))
                         {
                             return Blocked(command, database);
                         }
-                        if (body.GetElement(0).Name.Equals("dropDatabase", StringComparison.OrdinalIgnoreCase)
-                            && !await ConfirmDropDatabaseAsync(target).ConfigureAwait(false))
+                        if (dropDatabase && !await ConfirmDropDatabaseAsync(target).ConfigureAwait(false))
                         {
                             return Declined(command, target);
+                        }
+                        if (head.Name.Equals("drop", StringComparison.OrdinalIgnoreCase) && head.Value is BsonString dropped && guard.ConfirmWrites
+                            && !await guard.ConfirmAsync(new ShellConfirmation(ShellConfirmKind.Drop, target, dropped.Value, null,
+                                await connection.EstimatedCountAsync(target, dropped.Value, cancellationToken).ConfigureAwait(true))).ConfigureAwait(true))
+                        {
+                            return Declined(command, target, dropped.Value);
+                        }
+                        if (head.Name.Equals("dropIndexes", StringComparison.OrdinalIgnoreCase) && head.Value is BsonString indexed && guard.ConfirmWrites
+                            && !await guard.ConfirmAsync(new ShellConfirmation(ShellConfirmKind.DropIndex, target, indexed.Value, null, null,
+                                body.GetValue("index", "*").ToString())).ConfigureAwait(true))
+                        {
+                            return Declined(command, target, indexed.Value);
                         }
                     }
                     BsonDocument reply = await connection.RunCommandAsync(target, body, cancellationToken).ConfigureAwait(false);
@@ -317,12 +335,18 @@ internal sealed class ShellExecutor(MongoConnection connection, IShellGuard guar
             case "aggregate":
                 {
                     BsonArray pipeline = method.Arg(0) as BsonArray ?? throw new ShellExecutionException(loc.Format("Query_ErrNeedsPipeline", "aggregate"));
+                    // 库级管道($currentOp / $documents …)末尾同样可以接 $out / $merge 写出。
+                    bool writes = ShellParser.WritesPipeline(pipeline);
+                    if (writes && !guard.EnsureWritable(database))
+                    {
+                        return Blocked(command, database);
+                    }
                     var aggregateOptions = new AggregateOptions { MaxTime = MaxTime(options.MaxTimeMs), Comment = Comment(options) };
                     using IAsyncCursor<BsonDocument> cursor = await db.AggregateAsync(
                         PipelineDefinition<NoPipelineInput, BsonDocument>.Create(pipeline.Select(static s => s.AsBsonDocument)),
                         aggregateOptions, cancellationToken).ConfigureAwait(false);
                     (List<BsonDocument> docs, bool truncated) = await DrainAsync(cursor, options.MaxDocuments, cancellationToken).ConfigureAwait(false);
-                    return Documents(command, database, null, docs, truncated) with { Pipeline = pipeline };
+                    return Documents(command, database, null, docs, truncated) with { Pipeline = pipeline, ChangesCatalog = writes };
                 }
             default:
                 throw new ShellExecutionException(loc.Format("Query_ErrUnsupportedMethod", "db." + method.Name));
@@ -352,7 +376,7 @@ internal sealed class ShellExecutor(MongoConnection connection, IShellGuard guar
             case "aggregate":
                 {
                     BsonArray pipeline = Pipeline(method);
-                    bool writes = pipeline.Any(static s => s is BsonDocument d && (d.Contains("$out") || d.Contains("$merge")));
+                    bool writes = ShellParser.WritesPipeline(pipeline);
                     if (writes && !guard.EnsureWritable(database))
                     {
                         return Blocked(command, database);
@@ -583,9 +607,22 @@ internal sealed class ShellExecutor(MongoConnection connection, IShellGuard guar
         BsonValue? comment, ShellRunOptions options, CancellationToken cancellationToken)
     {
         ShellCall method = command.Method!;
+        // 解析器认得、但这里不落到驱动上的游标修饰:明说不支持,不能悄悄忽略 —— 用户以为读的是从节点 / majority,其实不是。
+        foreach (string unsupported in (string[])["readPref", "readConcern"])
+        {
+            if (command.Modifier(unsupported) is not null)
+            {
+                throw new ShellExecutionException(loc.Format("Query_ErrUnsupportedMethod", "." + unsupported));
+            }
+        }
         FindRequest request = BuildFindRequest(command, database, options.MaxTimeMs);
         var findOptions = new FindOptions<BsonDocument, BsonDocument>
         {
+            Min = command.Modifier("min")?.Document(0),
+            Max = command.Modifier("max")?.Document(0),
+            ReturnKey = command.Modifier("returnKey") is { } returnKey ? returnKey.Arg(0)?.ToBoolean() ?? true : null,
+            ShowRecordId = command.Modifier("showRecordId") is { } showRecordId ? showRecordId.Arg(0)?.ToBoolean() ?? true : null,
+            NoCursorTimeout = command.Modifier("noCursorTimeout") is not null ? true : null,
             MaxTime = maxTime,
             Comment = comment,
             Hint = request.Hint,
@@ -600,10 +637,12 @@ internal sealed class ShellExecutor(MongoConnection connection, IShellGuard guar
         // count() / size() / itcount() 接在 find 后面:变成按同一组条件计数。
         if ((command.Modifier("count") ?? command.Modifier("size") ?? command.Modifier("itcount")) is { } counter)
         {
+            // count() 默认不计 skip / limit;count(true)(applySkipLimit)与 size() / itcount() 一样计。
+            bool applySkipLimit = counter.Name != "count" || counter.Arg(0) is { } apply && apply.ToBoolean();
             var countOptions = new CountOptions
             {
-                Skip = counter.Name != "count" && request.Skip > 0 ? request.Skip : null,
-                Limit = counter.Name != "count" && request.Limit > 0 ? request.Limit : null,
+                Skip = applySkipLimit && request.Skip > 0 ? request.Skip : null,
+                Limit = applySkipLimit && request.Limit > 0 ? request.Limit : null,
                 Hint = request.Hint,
                 MaxTime = maxTime,
                 Comment = comment

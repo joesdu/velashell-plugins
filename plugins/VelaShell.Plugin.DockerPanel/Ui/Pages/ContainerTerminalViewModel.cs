@@ -29,6 +29,13 @@ public sealed class ContainerTerminalViewModel(DockerPanelViewModel shell, strin
     private DockerExecSession? _session;
     private CancellationTokenSource? _sessionCts;
     private bool _starting;
+    // 这个终端页自己的生命周期,DisposeAsync 时取消。建会话的每一步都挂在它上面,
+    // 每个 await 回来都看一眼 —— 否则抽屉关掉之后才建成的那条劫持连接没人释放,一直占着一个通道。
+    private readonly CancellationTokenSource _life = CancellationTokenSource.CreateLinkedTokenSource(shell.Lifetime);
+    private bool _disposed;
+    // 用户在「切换用户」里亲手挑过 shell。挑过就照办,不再替他探测 ——
+    // 早先挑了 /bin/sh,重连时又被探测改回了 bash。
+    private bool _shellPinned;
 
     /// <summary>终端控件(交给视图去承载;宿主给的是 Avalonia <c>Control</c>)。</summary>
     public object? TerminalControl => _view?.Control;
@@ -165,7 +172,8 @@ public sealed class ContainerTerminalViewModel(DockerPanelViewModel shell, strin
             return;
         }
         User = form.User;
-        Shell = form.Shell;
+        _shellPinned = !string.IsNullOrWhiteSpace(form.Shell);
+        Shell = _shellPinned ? form.Shell.Trim() : "/bin/bash";
         await RestartAsync().ConfigureAwait(true);
     }
 
@@ -195,7 +203,7 @@ public sealed class ContainerTerminalViewModel(DockerPanelViewModel shell, strin
     /// <summary>第一次进这一页时才建终端并连上。</summary>
     public async Task EnsureStartedAsync()
     {
-        if (_view is not null || _starting)
+        if (_view is not null || _starting || _disposed)
         {
             return;
         }
@@ -226,27 +234,42 @@ public sealed class ContainerTerminalViewModel(DockerPanelViewModel shell, strin
 
     private async Task StartSessionAsync()
     {
-        if (_view is not { } view || shell.Client is not { } client)
+        if (_disposed || _view is not { } view || shell.Client is not { } client)
         {
             return;
         }
         Status = "正在建立 exec 会话…";
+        CancellationToken life = _life.Token;
         try
         {
-            string resolved = await ResolveShellAsync(client).ConfigureAwait(true);
+            string resolved = await ResolveShellAsync(client, life).ConfigureAwait(true);
+            if (_disposed)
+            {
+                return;
+            }
             Shell = resolved;
             DockerExecSession session = await client.StartExecAsync(containerId, [resolved], tty: true,
                 string.IsNullOrWhiteSpace(User) ? null : User,
                 string.IsNullOrWhiteSpace(WorkingDir) ? null : WorkingDir,
-                shell.Lifetime).ConfigureAwait(true);
+                life).ConfigureAwait(true);
+            if (_disposed)
+            {
+                // 建成的那一刻抽屉已经关了:这条劫持连接没人要,当场还回去。
+                await session.DisposeAsync().ConfigureAwait(true);
+                return;
+            }
             _session = session;
-            _sessionCts = CancellationTokenSource.CreateLinkedTokenSource(shell.Lifetime);
+            _sessionCts = CancellationTokenSource.CreateLinkedTokenSource(life);
             Connected = true;
             Status = "已连接";
             OnPropertiesChanged(nameof(ExecIdText), nameof(HeaderText));
             // 先把当前尺寸报过去:远端默认 80×24,而控件多半不是这个大小。
             await ResizeRemoteAsync(view.Columns, view.Rows).ConfigureAwait(true);
             _ = PumpAsync(view, session, _sessionCts.Token);
+        }
+        catch (OperationCanceledException) when (life.IsCancellationRequested)
+        {
+            // 抽屉关了(或面板关了):不是失败,不必在一块没人看的终端上写字。
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -271,10 +294,10 @@ public sealed class ContainerTerminalViewModel(DockerPanelViewModel shell, strin
     /// 所以先探一次,探不动就退回 <c>/bin/sh</c>。
     /// </para>
     /// </summary>
-    private async Task<string> ResolveShellAsync(DockerClient client)
+    private async Task<string> ResolveShellAsync(DockerClient client, CancellationToken cancellationToken)
     {
-        // 用户手动指定过就不猜了。
-        if (Shell.Length > 0 && !ShellCandidates.Contains(Shell))
+        // 用户手动指定过就不猜了 —— 包括他明确挑了候选里的某一个(比如 /bin/sh)。
+        if (Shell.Length > 0 && (_shellPinned || !ShellCandidates.Contains(Shell)))
         {
             return Shell;
         }
@@ -284,7 +307,7 @@ public sealed class ContainerTerminalViewModel(DockerPanelViewModel shell, strin
             {
                 ExecCapture probe = await client
                     .ExecCaptureAsync(containerId, ["/bin/sh", "-c", $"command -v {candidate} >/dev/null"],
-                        cancellationToken: shell.Lifetime)
+                        cancellationToken: cancellationToken)
                     .ConfigureAwait(true);
                 if (probe.ExitCode == 0)
                 {
@@ -310,13 +333,21 @@ public sealed class ContainerTerminalViewModel(DockerPanelViewModel shell, strin
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Ui.Post(() => Status = $"会话中断:{ex.Message}");
+            Ui.Post(() =>
+            {
+                if (ReferenceEquals(_session, session))
+                {
+                    Status = $"会话中断:{ex.Message}";
+                }
+            });
         }
         finally
         {
             Ui.Post(() =>
             {
-                if (Connected)
+                // 只收拾**自己那一个**会话。重连时旧泵的收尾可能晚于新会话建好才轮到 ——
+                // 不认身份的话,它会把刚连上的新会话标成"已结束"。
+                if (ReferenceEquals(_session, session) && Connected)
                 {
                     Connected = false;
                     Status = "会话已结束";
@@ -337,13 +368,13 @@ public sealed class ContainerTerminalViewModel(DockerPanelViewModel shell, strin
     /// </summary>
     private async Task ResizeRemoteAsync(int columns, int rows)
     {
-        if (_session is not { } session || !Connected || columns <= 0 || rows <= 0)
+        if (_disposed || _session is not { } session || !Connected || columns <= 0 || rows <= 0)
         {
             return;
         }
         try
         {
-            await session.ResizeAsync(rows, columns, shell.Lifetime).ConfigureAwait(true);
+            await session.ResizeAsync(rows, columns, _life.Token).ConfigureAwait(true);
         }
         catch (Exception)
         {
@@ -360,16 +391,19 @@ public sealed class ContainerTerminalViewModel(DockerPanelViewModel shell, strin
 
     private async Task StopSessionAsync(string? status)
     {
-        if (_sessionCts is { } cts)
+        // 字段先摘下来再等:等的时候进来的另一次调用(或旧泵的收尾)看到的已经是"没有会话"。
+        CancellationTokenSource? cts = _sessionCts;
+        _sessionCts = null;
+        DockerExecSession? session = _session;
+        _session = null;
+        if (cts is not null)
         {
             await cts.CancelAsync().ConfigureAwait(true);
             cts.Dispose();
-            _sessionCts = null;
         }
-        if (_session is { } session)
+        if (session is not null)
         {
             await session.DisposeAsync().ConfigureAwait(true);
-            _session = null;
         }
         Connected = false;
         if (status is not null)
@@ -408,6 +442,13 @@ public sealed class ContainerTerminalViewModel(DockerPanelViewModel shell, strin
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        // 先取消:还在建立中的 exec 会在它的 await 回来之后看到这一位,把建成的会话当场还回去。
+        await _life.CancelAsync().ConfigureAwait(false);
         await StopSessionAsync(null).ConfigureAwait(false);
         if (_view is { } view)
         {
@@ -415,5 +456,6 @@ public sealed class ContainerTerminalViewModel(DockerPanelViewModel shell, strin
             view.Dispose();
             _view = null;
         }
+        _life.Dispose();
     }
 }

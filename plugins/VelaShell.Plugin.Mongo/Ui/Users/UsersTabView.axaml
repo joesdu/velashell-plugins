@@ -385,7 +385,7 @@
                 <!-- 新建用户:账号那一节 -->
                 <StackPanel Spacing="6" IsVisible="{Binding IsNew}">
                   <TextBlock Classes="label" Text="{Binding Loc[Users_Account]}" />
-                  <Grid ColumnDefinitions="*,10,*" RowDefinitions="Auto,10,Auto">
+                  <Grid ColumnDefinitions="*,10,*" RowDefinitions="Auto,10,Auto,10,Auto">
                     <StackPanel Grid.Row="0" Grid.Column="0" Spacing="5">
                       <TextBlock Classes="ui small secondary" Text="{Binding Loc[Users_UserName]}" />
                       <TextBox x:Name="NewUserNameBox" Theme="{StaticResource MongoTextBox}" Height="28" Text="{Binding NewName}" />
@@ -411,6 +411,12 @@
                         <TextBlock Classes="ui small secondary" Text="{Binding Loc[Users_Password]}" />
                       </DockPanel>
                       <TextBox Theme="{StaticResource MongoTextBox}" Height="28" Text="{Binding Password}" PasswordChar="{Binding PasswordChar}" />
+                    </StackPanel>
+                    <StackPanel Grid.Row="4" Grid.Column="0" Spacing="5">
+                      <TextBlock Classes="ui small secondary" Text="{Binding Loc[Users_ConfirmPassword]}" />
+                      <TextBox Theme="{StaticResource MongoTextBox}" Height="28" Text="{Binding PasswordConfirm}" PasswordChar="{Binding PasswordChar}"
+                               Classes.invalid="{Binding PasswordMismatch}" />
+                      <TextBlock Classes="ui small err" Text="{Binding Loc[Users_PasswordMismatch]}" IsVisible="{Binding PasswordMismatch}" />
                     </StackPanel>
                     <StackPanel Grid.Row="2" Grid.Column="2" Spacing="5">
                       <TextBlock Classes="ui small secondary" Text="{Binding Loc[Users_Mechanism]}" />
