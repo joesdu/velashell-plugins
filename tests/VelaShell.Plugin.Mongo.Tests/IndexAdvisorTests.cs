@@ -180,7 +180,9 @@ public sealed class IndexAdvisorTests
             Index("note_text", BsonDocument.Parse("{ _fts: 'text', _ftsx: 1 }"), ops: 0, ageDays: 30),
             Index("paidAt_1", BsonDocument.Parse("{ paidAt: 1 }"), ops: 0, ageDays: 2),
             Index("sku_1", BsonDocument.Parse("{ sku: 1 }"), ops: 5, ageDays: 30),
-            Index("x_1", BsonDocument.Parse("{ x: 1 }"), ops: null, ageDays: 30)
+            Index("x_1", BsonDocument.Parse("{ x: 1 }"), ops: null, ageDays: 30),
+            // 唯一索引在约束写入,ops 为 0 也不能建议删。
+            Index("orderNo_1", BsonDocument.Parse("{ orderNo: 1 }"), ops: 0, ageDays: 30, extra: new BsonDocument("unique", true))
         ];
         AdvisorSuggestion unused = IndexAdvisor.Advise([], indexes, Now).Single();
         Assert.AreEqual(AdvisorKind.UnusedIndex, unused.Kind);

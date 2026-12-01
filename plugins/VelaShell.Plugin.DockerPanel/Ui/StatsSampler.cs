@@ -26,7 +26,10 @@ public sealed class StatsSampler(Func<DockerClient?> clientAccessor) : IAsyncDis
     private Action<IReadOnlyList<ContainerRow>>? _onRound;
 
     /// <summary>开始采样。</summary>
-    /// <param name="targets">每一轮要采哪些行(通常是"当前可见且在跑的")。</param>
+    /// <param name="targets">
+    /// 每一轮要采哪些行。它在**线程池**上被调用,所以只能返回一份已经发布好的不可变快照,
+    /// 不能现场去枚举 UI 线程正在改的集合。
+    /// </param>
     /// <param name="onRound">
     /// 每采完一轮回调一次。总览页的 CPU 趋势与 Top 5 靠它喂 ——
     /// 让总览自己再发一轮请求等于把同一批数据要两遍。
@@ -56,15 +59,28 @@ public sealed class StatsSampler(Func<DockerClient?> clientAccessor) : IAsyncDis
     {
         while (!token.IsCancellationRequested)
         {
-            DockerClient? client = clientAccessor();
-            IReadOnlyList<ContainerRow> rows = _targets?.Invoke() ?? [];
-            if (client is not null && rows.Count > 0)
+            // 整轮包在 try 里:这一圈要是因为任何意外(目标回调、客户端刚被换掉)抛出来,
+            // 没接住的话循环就此死掉 —— 而界面上看到的只是 sparkline 从此不再动,没人知道为什么。
+            try
             {
-                await Task.WhenAll(rows.Select(row => SampleAsync(client, row, token))).ConfigureAwait(false);
-                if (!token.IsCancellationRequested && _onRound is { } onRound)
+                DockerClient? client = clientAccessor();
+                IReadOnlyList<ContainerRow> rows = _targets?.Invoke() ?? [];
+                if (client is not null && rows.Count > 0)
                 {
-                    Ui.Post(() => onRound(rows));
+                    await Task.WhenAll(rows.Select(row => SampleAsync(client, row, token))).ConfigureAwait(false);
+                    if (!token.IsCancellationRequested && _onRound is { } onRound)
+                    {
+                        Ui.Post(() => onRound(rows));
+                    }
                 }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception)
+            {
+                // 这一轮作废,下一轮照常 —— 采样是锦上添花,不值得为一次意外停掉。
             }
             try
             {

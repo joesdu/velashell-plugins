@@ -153,6 +153,9 @@ internal sealed class ConflictDialogViewModel : DialogViewModel
     /// <summary>合并(按每行的选择)。</summary>
     public AsyncCommand MergeCommand { get; }
 
+    /// <summary>选了一条出路才关的(否则是 × / Esc「先不处理」,或被别的对话框顶掉)。</summary>
+    internal bool IsChosen { get; private set; }
+
     private async Task FinishAsync(ConflictChoice choice)
     {
         if (_resolved)
@@ -160,6 +163,7 @@ internal sealed class ConflictDialogViewModel : DialogViewModel
             return;
         }
         _resolved = true;
+        IsChosen = true;
         HashSet<string> keep = choice == ConflictChoice.Merge
             ? Rows.Where(static r => r.UseMine).Select(static r => r.Path).ToHashSet(StringComparer.Ordinal)
             : [with(StringComparer.Ordinal)];

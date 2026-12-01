@@ -25,6 +25,9 @@ public sealed class LineBuffer<T>(ObservableCollection<T> target, int max)
     private readonly Lock _gate = new();
     private readonly List<T> _pending = [];
     private DispatcherTimer? _timer;
+    // 定时器已经在走(或者启动请求已经排进 UI 队列)时为 1。早先每一行都 Post 一次 Start ——
+    // 三千行就是三千个调度任务,攒批省下来的开销又原样花了回去。
+    private int _armed;
 
     /// <summary>加一行。可以从任何线程调用。</summary>
     public void Add(T item)
@@ -33,7 +36,10 @@ public sealed class LineBuffer<T>(ObservableCollection<T> target, int max)
         {
             _pending.Add(item);
         }
-        Ui.Post(Start);
+        if (Interlocked.Exchange(ref _armed, 1) == 0)
+        {
+            Ui.Post(Start);
+        }
     }
 
     /// <summary>清空(界面上的和还没交出去的一起)。</summary>
@@ -69,21 +75,26 @@ public sealed class LineBuffer<T>(ObservableCollection<T> target, int max)
             {
                 // 空转两轮就把定时器停了 —— 一个面板上同时开着好几处日志时,
                 // 常驻的定时器加起来也是一笔开销。
-                if (_timer is { } idle)
+                if (_timer is { IsEnabled: true } idle)
                 {
                     idle.Tick -= OnTick;
                     idle.Stop();
                 }
+                // 在锁里放下标志:Add 先进 _pending 再看标志,锁保证两者不会错过彼此。
+                Volatile.Write(ref _armed, 0);
                 return;
             }
-            batch = [.. _pending];
+            // 这一批本身就超过上限(tail=all 的开头常见)时,超出的部分直接不交 ——
+            // 先加进集合再从头一行一行删,是 O(n²) 的白干。
+            int skip = Math.Max(0, _pending.Count - max);
+            batch = _pending.GetRange(skip, _pending.Count - skip);
             _pending.Clear();
         }
         foreach (T? item in batch)
         {
             target.Add(item);
         }
-        // 按行截断:从最旧的开始扔,直到回到上限之内。
+        // 按行截断:从最旧的开始扔,直到回到上限之内(最多扔这一批的行数)。
         while (target.Count > max)
         {
             target.RemoveAt(0);

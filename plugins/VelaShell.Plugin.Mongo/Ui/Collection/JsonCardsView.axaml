@@ -128,10 +128,18 @@
               <Panel Margin="0,6">
                 <ui:CodeEditor Classes="card" FontSize="{DynamicResource VelaFontSize11}" HighlightCurrentLine="False" IsVisible="{Binding IsReadOnlyView}" IsReadOnly="True" Text="{Binding Text}"
                                Language="{Binding Language}" LineMarks="{Binding Marks}" />
-                <ui:CodeEditor Classes="card edit" FontSize="{DynamicResource VelaFontSize11}" IsVisible="{Binding IsEditing}" Text="{Binding EditText}" Language="{Binding Language}"
-                               Diagnostics="{Binding Diagnostics}" LineMarks="{Binding EditMarks}" CompletionProvider="{Binding Completion}"
-                               CaretLine="{Binding CaretLine, Mode=OneWayToSource}" CaretColumn="{Binding CaretColumn, Mode=OneWayToSource}"
-                               CaretOffset="{Binding CaretOffset, Mode=OneWayToSource}" />
+                <!-- 编辑用的那个编辑器按需才建(EditSurface 只在编辑中非空):一页几十张卡片,
+                     每张都常驻一个隐藏的 AvaloniaEdit 太重。 -->
+                <ContentControl IsVisible="{Binding IsEditing}" Content="{Binding EditSurface}">
+                  <ContentControl.ContentTemplate>
+                    <DataTemplate x:DataType="ui:JsonCardViewModel">
+                      <ui:CodeEditor Classes="card edit" FontSize="{DynamicResource VelaFontSize11}" Text="{Binding EditText}" Language="{Binding Language}"
+                                     Diagnostics="{Binding Diagnostics}" LineMarks="{Binding EditMarks}" CompletionProvider="{Binding Completion}"
+                                     CaretLine="{Binding CaretLine, Mode=OneWayToSource}" CaretColumn="{Binding CaretColumn, Mode=OneWayToSource}"
+                                     CaretOffset="{Binding CaretOffset, Mode=OneWayToSource}" />
+                    </DataTemplate>
+                  </ContentControl.ContentTemplate>
+                </ContentControl>
               </Panel>
             </DockPanel>
           </Border>

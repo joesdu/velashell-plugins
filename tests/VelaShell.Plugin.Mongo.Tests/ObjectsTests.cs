@@ -195,11 +195,13 @@ public sealed class ObjectsTests
             ObjectsTabViewModel tab = bench.ViewModel.Tabs.OfType<ObjectsTabViewModel>().Single(t => t.Database == db);
             await tab.ReloadAsync();
 
-            // 清空:确认框不要求手打(开发环境、未开写前确认),点确认即删光文档。
+            // 清空:与删除同口径 —— 集合里有数据就要手打名称(哪怕没开写前确认),确认后删光文档。
             tab.SelectedItem = tab.Items.Single(static i => i.Name == "keep");
             tab.EmptyCommand.Execute(null);
             ConfirmDialogViewModel empty = await WaitForConfirmAsync(bench);
-            Assert.IsFalse(empty.RequiresTyping);
+            Assert.IsTrue(empty.RequiresTyping);
+            Assert.IsFalse(empty.CanConfirm);
+            empty.Typed = "keep";
             empty.ConfirmCommand.Execute(null);
             await WaitUntilAsync(() => database.GetCollection<BsonDocument>("keep").CountDocuments(FilterDefinition<BsonDocument>.Empty) == 0);
             long left = await database.GetCollection<BsonDocument>("keep").CountDocumentsAsync(FilterDefinition<BsonDocument>.Empty);

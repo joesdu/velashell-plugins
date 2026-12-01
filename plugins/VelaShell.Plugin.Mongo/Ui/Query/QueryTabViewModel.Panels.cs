@@ -291,7 +291,41 @@ internal sealed partial class QueryTabViewModel
     // ── 导出为代码 / code lens ──────────────────────────────────────────────
 
     /// <summary>示例代码里的连接串(只有端点,不带凭据)。</summary>
-    private string SampleConnectionString => "mongodb://" + Workspace.Connection.Endpoint;
+    private string SampleConnectionString => SampleConnection().Uri;
+
+    /// <summary>
+    /// 示例代码里的连接串:按保存的连接重新拼一条**真实可用**、不带凭据的串 ——
+    /// <see cref="MongoConnection.Endpoint" /> 是给人看的(URI 形态自带 <c>mongodb://</c>、
+    /// 跳板形态后面跟着 <c>↝ 跳板名</c>、SRV 要写成 <c>mongodb+srv://</c>),拼在 <c>mongodb://</c> 后面就是一条坏串。
+    /// 走 SSH 跳板时串里是跳板后面的真实目标,另给一句注释提醒代码那台机器得自己够得着它。
+    /// </summary>
+    /// <returns>(连接串, 注释文字;没有为 <see langword="null" />)。</returns>
+    internal (string Uri, string? Note) SampleConnection() =>
+        SampleConnection((Workspace as MongoSession)?.Entry.Profile, Workspace.Connection.Endpoint, Loc);
+
+    /// <summary>按保存的连接拼示例连接串(不带用户名与口令);没有保存的连接时退回端点。</summary>
+    /// <param name="saved">保存的连接;没有为 <see langword="null" />。</param>
+    /// <param name="endpoint">连接的显示端点(退路)。</param>
+    /// <param name="loc">文案表。</param>
+    /// <returns>(连接串, 注释文字)。</returns>
+    internal static (string Uri, string? Note) SampleConnection(MongoProfile? saved, string endpoint, Loc loc)
+    {
+        string fallback = endpoint.StartsWith("mongodb", StringComparison.Ordinal) ? endpoint : "mongodb://" + endpoint;
+        if (saved is null)
+        {
+            return (fallback, null);
+        }
+        MongoProfile profile = saved.Clone();
+        profile.Username = "";
+        if (profile.Parsed.Topology == MongoTopology.Uri)
+        {
+            profile.Host = ConnectionDialogViewModel.StripCredentials(profile.Host).Uri;
+        }
+        // 草稿里不放跳板:预览按保存的目标地址拼(跳板只在连接时改写成本机转发端口)。
+        string uri = ConnectionProbe.Preview(profile.ToRequest(""), loc)?.Text ?? fallback;
+        string? note = profile.Parsed.JumpSessionId.Length > 0 ? loc["Query_CodeTunnelNote"] : null;
+        return (uri, note);
+    }
 
     private (ShellCommand? Command, string Database) CommandAt(ShellStatement? statement)
     {
@@ -320,7 +354,8 @@ internal sealed partial class QueryTabViewModel
             }
             return;
         }
-        Workspace.ShowDialog(new CodeExportDialogViewModel(Workspace, command, database, SampleConnectionString, target));
+        (string uri, string? note) = SampleConnection();
+        Workspace.ShowDialog(new CodeExportDialogViewModel(Workspace, command, database, uri, target, note));
     }
 
     /// <summary>code lens「复制为 C#」。</summary>
@@ -331,7 +366,9 @@ internal sealed partial class QueryTabViewModel
         {
             return;
         }
-        await Workspace.CopyAsync(CodeExport.Generate(command, database, CodeTarget.CSharp, SampleConnectionString)).ConfigureAwait(true);
+        (string uri, string? note) = SampleConnection();
+        string code = CodeExportDialogViewModel.WithNote(CodeExport.Generate(command, database, CodeTarget.CSharp, uri), note, CodeTarget.CSharp);
+        await Workspace.CopyAsync(code).ConfigureAwait(true);
         Workspace.Toast(new ToastRequest { Title = Loc.Format("Query_CodeCopied", "C#"), Kind = ToastKind.Success });
     }
 

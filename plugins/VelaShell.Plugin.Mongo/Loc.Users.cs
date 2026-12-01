@@ -70,6 +70,7 @@ public sealed partial class Loc
         ("Users_BadAddress", "Not an IP address or CIDR: {0}", "不是 IP 地址或 CIDR：{0}"),
         ("Users_NeedName", "Enter a user name", "请填写用户名"),
         ("Users_NeedPassword", "Enter or generate a password", "请填写或生成密码"),
+        ("Users_NeedConfirmPassword", "Type the password again to confirm it", "请再输一遍密码以确认"),
         ("Users_NameTaken", "{0} already exists", "{0} 已存在"),
 
         // ── 角色编辑器 ──
@@ -124,6 +125,13 @@ public sealed partial class Loc
             "A strong random password replaces the current one of {0}. It is copied to the clipboard and shown once. Applications still using the old password fail at their next login.",
             "将为 {0} 生成一个强随机密码并立即替换当前密码;新密码复制到剪贴板并只显示一次。仍在用旧密码的应用下次登录时会失败。"),
         ("Users_PasswordChanged", "Password of {0} changed", "已更新 {0} 的密码"),
+        ("Users_SelfPasswordTitle", "Change the password of the current connection's user?", "修改当前连接所用账号的密码?"),
+        ("Users_SelfPasswordBody",
+            "{0} is the identity this connection logged in with. Sockets already open stay authenticated, but new pooled sockets and reconnects use the password the connection was opened with and will be rejected until you reconnect. If this connection has a saved password, it is updated to the new one.",
+            "{0} 是这条连接登录所用的身份。已打开的连接不受影响,但连接池新开的连接与重连仍用打开时的密码,会被拒绝,直到重新连接。这条连接若保存了密码,会一并更新成新密码。"),
+        ("Users_SelfPasswordContinue", "Continue", "继续"),
+        ("Users_SavedPasswordUpdated", "Saved password of this connection updated — reconnect to use it", "已更新这条连接保存的密码 —— 重新连接后生效"),
+        ("Users_SavedPasswordFailed", "The saved password of this connection could not be updated: {0}", "未能更新这条连接保存的密码:{0}"),
         ("Users_ResetTitle", "Reset password", "重置密码"),
         ("Users_NewPassword", "New password", "新密码"),
         ("Users_ConfirmPassword", "Type it again", "再输一遍"),

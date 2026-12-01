@@ -6,12 +6,20 @@
   "publisher": "velashell",
   "entry": "VelaShell.Plugin.Rdp.dll",
   "apiLevel": 2,
-  "minHostVersion": "1.8.9",
+  "minHostVersion": "1.9.4",
   "minSdkVersion": "2.2.0",
   "hostMode": "inProcess",
   "license": "MIT",
   "homepage": "https://github.com/VelaShell/velashell-plugins",
-  "permissions": ["network", "clipboard.read", "clipboard.write", "fs.local.read", "fs.local.write", "i18n.read"],
-  "contributes": { "workspaces": [{ "id": "velashell.rdp", "displayName": "RDP", "defaultPort": 3389 }] },
-  "activationEvents": ["onWorkspace:velashell.rdp"]
+  "permissions": [ "network", "clipboard.read", "clipboard.write", "fs.local.read", "fs.local.write", "i18n.read" ],
+  "contributes": {
+    "workspaces": [
+      {
+        "id": "velashell.rdp",
+        "displayName": "RDP",
+        "defaultPort": 3389
+      }
+    ]
+  },
+  "activationEvents": [ "onWorkspace:velashell.rdp" ]
 }

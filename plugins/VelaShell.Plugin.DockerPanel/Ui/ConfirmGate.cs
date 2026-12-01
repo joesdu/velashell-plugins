@@ -264,6 +264,9 @@ public sealed class ConfirmGate : ObservableObject
     {
         if (_pending is not null)
         {
+            // 拒绝不能是静默的:用户按了「删除」,什么都没发生,他只会再按一次 ——
+            // 或者以为删掉了。外壳挂在这个事件上,在状态栏里说清楚为什么没反应。
+            RejectedWhileBusy?.Invoke(request);
             return Task.FromResult(false);
         }
         _pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -295,6 +298,9 @@ public sealed class ConfirmGate : ObservableObject
         });
         return _pending.Task;
     }
+
+    /// <summary>闸门正开着时又来了一条请求(那一条被拒绝了)。</summary>
+    public event Action<ConfirmRequest>? RejectedWhileBusy;
 
     /// <summary>面板关闭时把等待中的请求当作取消。</summary>
     public void CancelPending() => Complete(false);

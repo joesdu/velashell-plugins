@@ -6,7 +6,7 @@
   "publisher": "velashell",
   "entry": "VelaShell.Plugin.Mongo.dll",
   "apiLevel": 2,
-  "minHostVersion": "1.8.9",
+  "minHostVersion": "1.9.4",
   // 连接由插件自己管:SSH 跳板要经宿主打开一条已保存的 SSH 会话(ISessionsApi.OpenAsync)
   // 再在上面开 TCP 流(IRemoteTunnelApi.OpenTcpAsync)。前者是 2.0.1 才有的面,apiLevel 表达不了这一档,
   // 所以钉 minSdkVersion(同 DockerPanel)。现在用到的最高一档是 2.0.4 的 PluginIcon

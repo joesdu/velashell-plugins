@@ -146,8 +146,8 @@
                       <TextBlock Classes="mono small muted" Text="{Binding Example}" />
                       <Button Classes="link" Theme="{StaticResource MongoToolButton}"
                               Command="{Binding $parent[UserControl].((ui:DesignTabViewModel)DataContext).OpenFailureCommand}"
-                              CommandParameter="{Binding}">
-                        <TextBlock Classes="ui small info" Text="{Binding $parent[UserControl].((ui:DesignTabViewModel)DataContext).Loc[Design_ViewInGrid]}" />
+                              CommandParameter="{Binding}" ToolTip.Tip="{Binding ViewTip}">
+                        <TextBlock Classes="ui small info" Text="{Binding ViewText}" />
                       </Button>
                     </StackPanel>
                   </StackPanel>

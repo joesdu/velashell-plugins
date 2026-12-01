@@ -30,7 +30,7 @@ internal sealed record SavedItem(string Name, string Content, DateTimeOffset Sav
 /// </para>
 /// </summary>
 /// <param name="context">插件上下文。</param>
-internal sealed class MongoStore(IPluginContext context)
+internal sealed partial class MongoStore(IPluginContext context)
 {
     private const string HistoryMeasurement = "query_history";
     private const int HistoryLimit = 300;
@@ -103,7 +103,11 @@ internal sealed class MongoStore(IPluginContext context)
         await SetAsync(Key("saved-" + kind, connectionKey, ""), next).ConfigureAwait(false);
     }
 
-    /// <summary>追加一条查询历史。</summary>
+    /// <summary>
+    /// 追加一条查询历史。落盘前先脱敏(<see cref="RedactHistoryText" />:口令字面量换成星号)再截断到
+    /// <see cref="HistoryTextLimit" /> —— 口令只该在宿主的密钥库里,不该躺在明文的历史表里;
+    /// 一段几兆的脚本也不该整段塞进每一条历史。
+    /// </summary>
     public async Task AppendQueryHistoryAsync(string connectionKey, QueryHistoryEntry entry)
     {
         if (await OpenHistoryAsync().ConfigureAwait(false) is not { } series)
@@ -117,7 +121,7 @@ internal sealed class MongoStore(IPluginContext context)
                 new Dictionary<string, string> { ["conn"] = connectionKey, ["db"] = entry.Database },
                 new Dictionary<string, TimeSeriesValue>
                 {
-                    ["text"] = TimeSeriesValue.FromText(entry.Text),
+                    ["text"] = TimeSeriesValue.FromText(PrepareHistoryText(entry.Text)),
                     ["ms"] = TimeSeriesValue.FromInteger(entry.ElapsedMs),
                     ["ok"] = TimeSeriesValue.FromFlag(entry.Ok)
                 })).ConfigureAwait(false);
@@ -193,4 +197,49 @@ internal sealed class MongoStore(IPluginContext context)
 
     private static string Key(string kind, string connectionKey, string ns) =>
         string.Create(CultureInfo.InvariantCulture, $"{kind}:{connectionKey}:{ns}");
+
+    /// <summary>一条历史最多存多少个字符(超出截断并加省略号)。</summary>
+    internal const int HistoryTextLimit = 8 * 1024;
+
+    /// <summary>脱敏 + 截断(先脱敏再截,免得截断把口令字面量切成半截、正则认不出来)。</summary>
+    internal static string PrepareHistoryText(string text)
+    {
+        string redacted = RedactHistoryText(text);
+        return redacted.Length > HistoryTextLimit ? redacted[..HistoryTextLimit] + "…" : redacted;
+    }
+
+    /// <summary>
+    /// 把语句里的口令换成 <c>"***"</c>:
+    /// <c>pwd</c> / <c>password</c> / <c>passwordDigest</c> 键后的字符串字面量(<c>createUser</c>、<c>updateUser</c>、<c>db.auth({…})</c>);
+    /// <c>changeUserPassword(user, "…")</c> 与 <c>db.auth(user, "…")</c> 的第二个实参;连接串里 <c>user:口令@</c> 的口令。
+    /// <c>pwd: passwordPrompt()</c> 之类不是字面量的值原样保留 —— 那里本来就没有口令。
+    /// </summary>
+    internal static string RedactHistoryText(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return text;
+        }
+        string result = PasswordField().Replace(text, static m => m.Groups["key"].Value + Mask(m.Groups["quote"].Value));
+        result = PasswordArgument().Replace(result, static m => m.Groups["head"].Value + Mask(m.Groups["quote"].Value));
+        return UriPassword().Replace(result, static m => m.Groups["head"].Value + "****@");
+    }
+
+    private static string Mask(string quote) => quote + "***" + quote;
+
+    // 字符串字面量:"…" 或 '…' 或 `…`,含转义。
+    private const string Literal = """(?<quote>["'`])(?:\\.|(?!\k<quote>).)*\k<quote>""";
+
+    [System.Text.RegularExpressions.GeneratedRegex(
+        """(?<key>(?:["']?)\b(?:pwd|password|passwordDigest)\b(?:["']?)\s*:\s*)""" + Literal,
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline)]
+    private static partial System.Text.RegularExpressions.Regex PasswordField();
+
+    [System.Text.RegularExpressions.GeneratedRegex(
+        """(?<head>\b(?:changeUserPassword|auth)\s*\(\s*(?:["'`](?:\\.|[^"'`\\])*["'`]|[\w.$]+)\s*,\s*)""" + Literal,
+        System.Text.RegularExpressions.RegexOptions.Singleline)]
+    private static partial System.Text.RegularExpressions.Regex PasswordArgument();
+
+    [System.Text.RegularExpressions.GeneratedRegex("""(?<head>mongodb(?:\+srv)?://[^:/@\s"'`]+:)[^@\s"'`]*@""", System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
+    private static partial System.Text.RegularExpressions.Regex UriPassword();
 }

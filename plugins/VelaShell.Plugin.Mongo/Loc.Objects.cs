@@ -92,6 +92,7 @@ public sealed partial class Loc
         ("Obj_CopiedDdl", "Copied the structure of {0}", "已复制 {0} 的结构"),
         ("Obj_CopiedDdlDetail", "{0} lines of mongosh", "{0} 行 mongosh 脚本"),
         ("Obj_DropBucketTitle", "Drop GridFS bucket", "删除 GridFS 存储桶"),
+        ("Obj_DropBucketPartial", "Bucket {0} was only partly dropped: {1} is still there ({2})", "存储桶 {0} 只删掉了一半:{1} 还在({2})"),
         ("Obj_DropBucketBody", "This permanently deletes the bucket {0} — both .files and .chunks — and every file in it. This cannot be undone.",
             "将永久删除存储桶 {0}(.files 与 .chunks 两个集合)及其中全部文件。此操作无法撤销。")
     ];

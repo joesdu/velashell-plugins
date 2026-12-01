@@ -366,6 +366,15 @@
                 </StackPanel>
               </Button>
             </StackPanel>
+            <StackPanel Spacing="6" IsVisible="{Binding HasBackupFile}">
+              <TextBlock Classes="ui small muted medium" Text="{Binding Loc[Imp_BackupFile]}" />
+              <Button Theme="{StaticResource MongoToolButton}" Padding="0" HorizontalAlignment="Left" Command="{Binding OpenBackupCommand}">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                  <ui:Glyph Key="Mongo.file-text" Size="12" Brush="{DynamicResource VelaInfo}" />
+                  <TextBlock Classes="mono small info trim" Text="{Binding BackupFile}" />
+                </StackPanel>
+              </Button>
+            </StackPanel>
           </StackPanel>
         </Panel>
       </DockPanel>

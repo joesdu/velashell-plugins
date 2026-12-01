@@ -107,9 +107,21 @@ internal static class ConnectionProbe
             {
                 options.Add(("authMechanism", uriMechanism));
             }
-            if (url.ReadPreference is { } preference && preference.ReadPreferenceMode != ReadPreferenceMode.Primary)
+            // 表单里显式改过的读偏好覆盖 URI 的(与 MongoConnection.BuildSettings 同一口径)。
+            ReadPreferenceMode? mode = settings.ReadPreferenceSet
+                ? MongoConnection.ParseReadPreference(settings.ReadPreference).ReadPreferenceMode
+                : url.ReadPreference?.ReadPreferenceMode;
+            if (mode is { } readMode && readMode != ReadPreferenceMode.Primary)
             {
-                options.Add(("readPreference", ReadPreferenceName(preference.ReadPreferenceMode)));
+                options.Add(("readPreference", ReadPreferenceName(readMode)));
+            }
+            if (settings.AppNameSet && settings.AppName is { Length: > 0 } formApp)
+            {
+                options.Add(("appName", formApp));
+            }
+            else if (url.ApplicationName is { Length: > 0 } uriApp)
+            {
+                options.Add(("appName", uriApp));
             }
             if (url.UseTls && !srv)
             {

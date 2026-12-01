@@ -6,7 +6,7 @@
   "publisher": "velashell",
   "entry": "VelaShell.Plugin.Redis.dll",
   "apiLevel": 2,
-  "minHostVersion": "1.8.9",
+  "minHostVersion": "1.9.4",
   // 用到的最高一档 SDK 面是 2.0.4 的 PluginIcon(经 WorkspaceDescriptor.Icon 自报页签图标)。
   // apiLevel 表达不了这一档(它只在**破坏性**变更时才动),不声明的话在 2.0.0–2.0.3 的宿主上
   // 是激活时的运行期 TypeLoadException / MissingMethodException,而不是发现期的「不兼容」。
@@ -17,7 +17,11 @@
   // 用户点到它(或打开一条 Redis 会话)才触发下面的惰性激活。
   "contributes": {
     "workspaces": [
-      { "id": "velashell.redis", "displayName": "Redis", "defaultPort": 6379 }
+      {
+        "id": "velashell.redis",
+        "displayName": "Redis",
+        "defaultPort": 6379
+      }
     ],
     // 命令面板入口:从当前已连接的 SSH 会话里探测 Redis 实例并提议连接。
     // 声明在这里,发现期就进命令面板 —— 用户按下它才装载本插件。

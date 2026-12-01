@@ -424,6 +424,10 @@ public sealed class OverviewPageViewModel : PageViewModel
         ReclaimDetail = "";
         _hostMemory = 0;
         _hostCpus = 0;
+        // 峰值与"持续高占用从何时起"都是上一台机器的 —— 换主机后留着,
+        // 新主机的 CPU 卡会顶着别人的峰值,Top 5 的"已持续 N 分钟"也是错的。
+        _cpuPeak = 0;
+        _hotSince.Clear();
         _reclaimRequested = false;
         OnPropertyChanged(nameof(HasAttention));
     }

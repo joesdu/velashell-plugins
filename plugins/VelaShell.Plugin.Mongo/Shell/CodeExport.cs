@@ -243,8 +243,18 @@ public static class CodeExport
 
         protected readonly SortedSet<string> Imports = [with(StringComparer.Ordinal)];
 
+        /// <summary>
+        /// 字面量里出现过 UUID(子类型 4)。PyMongo 与 Java 驱动默认的 uuidRepresentation 是 unspecified,
+        /// 直接编码 <c>uuid.UUID</c> / <c>java.util.UUID</c> 会抛错 —— 生成的客户端要设成 standard。
+        /// </summary>
+        protected bool UsesUuid { get; set; }
+
+        /// <summary>没有对应字面量、只能写成空值的 BSON 类型(在代码前面写一行注释说明)。</summary>
+        protected readonly SortedSet<string> Unmapped = [with(StringComparer.Ordinal)];
+
         public abstract string Write();
 
+        /// <summary>四种语言共用的双引号字符串字面量。<c>\uXXXX</c> 四种语言都认;U+0085 / U+2028 / U+2029 在 C# 源码里算换行,也转义。</summary>
         protected static string Escape(string text)
         {
             var b = new StringBuilder(text.Length + 2);
@@ -258,7 +268,8 @@ public static class CodeExport
                     '\n' => "\\n",
                     '\r' => "\\r",
                     '\t' => "\\t",
-                    _ => c < ' ' ? $"\\u{(int)c:x4}" : c.ToString()
+                    (char)0x85 or (char)0x2028 or (char)0x2029 => $"\\u{(int)c:x4}",
+                    _ => c < ' ' || c == (char)0x7f ? $"\\u{(int)c:x4}" : c.ToString()
                 });
             }
             _ = b.Append('"');
@@ -267,10 +278,35 @@ public static class CodeExport
 
         protected static string IsoString(BsonValue value) => BsonText.IsoDate(value);
 
+        /// <summary>日期能用 .NET / ISO 8601 表示(公元 1–9999 年);否则各语言退回毫秒构造。</summary>
+        protected static bool Representable(BsonValue value) => BsonText.IsRepresentableDate(value.AsBsonDateTime.MillisecondsSinceEpoch);
+
+        protected static long Millis(BsonValue value) => value.AsBsonDateTime.MillisecondsSinceEpoch;
+
         protected static DateTime Utc(BsonValue value) =>
             DateTimeOffset.FromUnixTimeMilliseconds(value.AsBsonDateTime.MillisecondsSinceEpoch).UtcDateTime;
 
+        /// <summary>double 字面量(整数值补 <c>.0</c>,免得变成整型)。NaN / ±∞ 由各语言自己写。</summary>
         protected static string Number(double d) => d.ToString("R", CultureInfo.InvariantCulture) is var s && (s.Contains('.') || s.Contains('E')) ? s : s + ".0";
+
+        /// <summary>double → 目标语言字面量;<paramref name="nan" />、<paramref name="positive" />、<paramref name="negative" /> 是该语言的写法。</summary>
+        protected static string DoubleLiteral(double d, string nan, string positive, string negative) =>
+            double.IsNaN(d) ? nan : double.IsPositiveInfinity(d) ? positive : double.IsNegativeInfinity(d) ? negative : Number(d);
+
+        /// <summary>二进制的 base64 文本。</summary>
+        protected static string Base64(BsonValue value) => Convert.ToBase64String(value.AsBsonBinaryData.Bytes);
+
+        /// <summary>记一个没有字面量的类型,返回该语言的空值。</summary>
+        protected string Unsupported(BsonValue value, string nullLiteral)
+        {
+            _ = Unmapped.Add(value.BsonType.ToString());
+            return nullLiteral;
+        }
+
+        /// <summary>代码前面的说明注释(有没有字面量可写的类型时)。</summary>
+        protected string UnmappedNote(string commentPrefix) => Unmapped.Count == 0
+            ? ""
+            : $"{commentPrefix} Note: BSON type(s) {string.Join(", ", Unmapped)} have no literal in this language; they are written as null below.\n";
 
         protected static string Pad(int level) => new(' ', level * 4);
     }
@@ -525,7 +561,7 @@ public static class CodeExport
                 case BsonType.Int64:
                     return value.AsInt64.ToString(CultureInfo.InvariantCulture) + "L";
                 case BsonType.Double:
-                    return Number(value.AsDouble);
+                    return DoubleLiteral(value.AsDouble, "double.NaN", "double.PositiveInfinity", "double.NegativeInfinity");
                 case BsonType.Decimal128:
                     return $"Decimal128.Parse({Escape(value.AsDecimal128.ToString())})";
                 case BsonType.Boolean:
@@ -534,6 +570,9 @@ public static class CodeExport
                     return "BsonNull.Value";
                 case BsonType.ObjectId:
                     return $"new ObjectId({Escape(value.AsObjectId.ToString())})";
+                case BsonType.DateTime when !Representable(value):
+                    // DateTime 表示不了(公元 1 年前 / 9999 年后):按毫秒构造 BsonDateTime。
+                    return $"new BsonDateTime({Millis(value).ToString(CultureInfo.InvariantCulture)}L)";
                 case BsonType.DateTime:
                     {
                         DateTime at = Utc(value);
@@ -566,13 +605,15 @@ public static class CodeExport
             {
                 _ = head.Append(import).Append('\n');
             }
-            _ = head.Append("\nclient = MongoClient(").Append(Escape(ConnectionString)).Append(")\n");
+            // uuid.UUID 要求客户端 uuidRepresentation=standard(PyMongo 4 默认 unspecified,编码时直接抛错)。
+            _ = head.Append("\nclient = MongoClient(").Append(Escape(ConnectionString))
+                .Append(UsesUuid ? ", uuidRepresentation=\"standard\")\n" : ")\n");
             _ = head.Append("db = client[").Append(Escape(Op.Database)).Append("]\n");
             if (Op.Collection is { } c)
             {
                 _ = head.Append("collection = db[").Append(Escape(c)).Append("]\n");
             }
-            return head.Append('\n').Append(Body).ToString().TrimEnd() + "\n";
+            return head.Append('\n').Append(UnmappedNote("#")).Append(Body).ToString().TrimEnd() + "\n";
         }
 
         private void Var(string name, BsonValue value) => Body.Append(name).Append(" = ").Append(Lit(value, 0)).Append('\n');
@@ -745,10 +786,14 @@ public static class CodeExport
                     }
                 case BsonType.String:
                     return Escape(value.AsString);
-                case BsonType.Int32 or BsonType.Int64:
-                    return value.ToInt64().ToString(CultureInfo.InvariantCulture);
+                case BsonType.Int32:
+                    return value.AsInt32.ToString(CultureInfo.InvariantCulture);
+                case BsonType.Int64:
+                    // 裸 int 在 PyMongo 里按大小编码:装得进 32 位就成了 Int32,类型悄悄变了。
+                    _ = Imports.Add("from bson.int64 import Int64");
+                    return $"Int64({value.AsInt64.ToString(CultureInfo.InvariantCulture)})";
                 case BsonType.Double:
-                    return Number(value.AsDouble);
+                    return DoubleLiteral(value.AsDouble, "float(\"nan\")", "float(\"inf\")", "float(\"-inf\")");
                 case BsonType.Decimal128:
                     _ = Imports.Add("from bson.decimal128 import Decimal128");
                     return $"Decimal128({Escape(value.AsDecimal128.ToString())})";
@@ -759,6 +804,10 @@ public static class CodeExport
                 case BsonType.ObjectId:
                     _ = Imports.Add("from bson import ObjectId");
                     return $"ObjectId({Escape(value.AsObjectId.ToString())})";
+                case BsonType.DateTime when !Representable(value):
+                    // Python 的 datetime 只到 1–9999 年;越界的毫秒值用 DatetimeMS(PyMongo 4.3+)。
+                    _ = Imports.Add("from bson.datetime_ms import DatetimeMS");
+                    return $"DatetimeMS({Millis(value).ToString(CultureInfo.InvariantCulture)})";
                 case BsonType.DateTime:
                     {
                         _ = Imports.Add("from datetime import datetime, timezone");
@@ -771,9 +820,32 @@ public static class CodeExport
                     return $"Regex({Escape(value.AsBsonRegularExpression.Pattern)}, {Escape(value.AsBsonRegularExpression.Options)})";
                 case BsonType.Binary when value.AsBsonBinaryData.SubType is BsonBinarySubType.UuidStandard:
                     _ = Imports.Add("import uuid");
+                    UsesUuid = true;
                     return $"uuid.UUID({Escape(value.AsBsonBinaryData.ToGuid().ToString())})";
+                case BsonType.Binary:
+                    _ = Imports.Add("import base64");
+                    _ = Imports.Add("from bson.binary import Binary");
+                    return $"Binary(base64.b64decode({Escape(Base64(value))}), {(int)value.AsBsonBinaryData.SubType})";
+                case BsonType.Timestamp:
+                    _ = Imports.Add("from bson.timestamp import Timestamp");
+                    return $"Timestamp({value.AsBsonTimestamp.Timestamp}, {value.AsBsonTimestamp.Increment})";
+                case BsonType.MinKey:
+                    _ = Imports.Add("from bson.min_key import MinKey");
+                    return "MinKey()";
+                case BsonType.MaxKey:
+                    _ = Imports.Add("from bson.max_key import MaxKey");
+                    return "MaxKey()";
+                case BsonType.JavaScript:
+                    _ = Imports.Add("from bson.code import Code");
+                    return $"Code({Escape(value.AsBsonJavaScript.Code)})";
+                case BsonType.JavaScriptWithScope:
+                    _ = Imports.Add("from bson.code import Code");
+                    return $"Code({Escape(value.AsBsonJavaScriptWithScope.Code)}, {Lit(value.AsBsonJavaScriptWithScope.Scope, level)})";
+                case BsonType.Symbol:
+                    return Escape(value.AsBsonSymbol.Name);
                 default:
-                    return Escape(value.ToString() ?? "");
+                    // Python 没有块注释,行内注释会把同一行后面的代码一起注释掉 —— 写 None,说明放在代码前面。
+                    return Unsupported(value, "None");
             }
         }
     }
@@ -969,8 +1041,12 @@ public static class CodeExport
                 case BsonType.Int64:
                     _ = Imports.Add("Long");
                     return $"Long.fromString({Escape(value.AsInt64.ToString(CultureInfo.InvariantCulture))})";
+                case BsonType.Double when double.IsFinite(value.AsDouble) && Math.Floor(value.AsDouble) == value.AsDouble:
+                    // JS 里 5 与 5.0 是同一个数,驱动按整数存成 Int32:整数值的 double 包一层 Double 保住类型。
+                    _ = Imports.Add("Double");
+                    return $"new Double({value.AsDouble.ToString("R", CultureInfo.InvariantCulture)})";
                 case BsonType.Double:
-                    return value.AsDouble.ToString("R", CultureInfo.InvariantCulture);
+                    return DoubleLiteral(value.AsDouble, "NaN", "Infinity", "-Infinity");
                 case BsonType.Decimal128:
                     _ = Imports.Add("Decimal128");
                     return $"Decimal128.fromString({Escape(value.AsDecimal128.ToString())})";
@@ -981,15 +1057,39 @@ public static class CodeExport
                 case BsonType.ObjectId:
                     _ = Imports.Add("ObjectId");
                     return $"new ObjectId({Escape(value.AsObjectId.ToString())})";
+                case BsonType.DateTime when !Representable(value):
+                    return $"new Date({Millis(value).ToString(CultureInfo.InvariantCulture)})";
                 case BsonType.DateTime:
                     return $"new Date({Escape(IsoString(value))})";
                 case BsonType.RegularExpression:
-                    return $"/{value.AsBsonRegularExpression.Pattern.Replace("/", "\\/", StringComparison.Ordinal)}/{value.AsBsonRegularExpression.Options}";
+                    _ = Imports.Add("BSONRegExp");
+                    // 用 BSONRegExp 而不是 /…/ 字面量:BSON 正则的选项(x、s、u…)与 JS 正则的不完全一样,模式里的换行也写得进字符串。
+                    return $"new BSONRegExp({Escape(value.AsBsonRegularExpression.Pattern)}, {Escape(value.AsBsonRegularExpression.Options)})";
                 case BsonType.Binary when value.AsBsonBinaryData.SubType is BsonBinarySubType.UuidStandard:
                     _ = Imports.Add("UUID");
                     return $"new UUID({Escape(value.AsBsonBinaryData.ToGuid().ToString())})";
+                case BsonType.Binary:
+                    _ = Imports.Add("Binary");
+                    return $"new Binary(Buffer.from({Escape(Base64(value))}, \"base64\"), {(int)value.AsBsonBinaryData.SubType})";
+                case BsonType.Timestamp:
+                    _ = Imports.Add("Timestamp");
+                    return $"new Timestamp({{ t: {value.AsBsonTimestamp.Timestamp}, i: {value.AsBsonTimestamp.Increment} }})";
+                case BsonType.MinKey:
+                    _ = Imports.Add("MinKey");
+                    return "new MinKey()";
+                case BsonType.MaxKey:
+                    _ = Imports.Add("MaxKey");
+                    return "new MaxKey()";
+                case BsonType.JavaScript:
+                    _ = Imports.Add("Code");
+                    return $"new Code({Escape(value.AsBsonJavaScript.Code)})";
+                case BsonType.JavaScriptWithScope:
+                    _ = Imports.Add("Code");
+                    return $"new Code({Escape(value.AsBsonJavaScriptWithScope.Code)}, {Lit(value.AsBsonJavaScriptWithScope.Scope, level)})";
+                case BsonType.Symbol:
+                    return Escape(value.AsBsonSymbol.Name);
                 default:
-                    return Escape(value.ToString() ?? "");
+                    return $"null /* {value.BsonType}: no literal */";
             }
         }
 
@@ -1012,12 +1112,29 @@ public static class CodeExport
                 _ = Imports.Add("com.mongodb.client.MongoCollection");
             }
             Statement();
+            if (UsesUuid)
+            {
+                _ = Imports.Add("com.mongodb.ConnectionString");
+                _ = Imports.Add("com.mongodb.MongoClientSettings");
+                _ = Imports.Add("org.bson.UuidRepresentation");
+            }
             var head = new StringBuilder();
             foreach (string import in Imports)
             {
                 _ = head.Append("import ").Append(import).Append(";\n");
             }
-            _ = head.Append("\nMongoClient client = MongoClients.create(").Append(Escape(ConnectionString)).Append(");\n");
+            if (UsesUuid)
+            {
+                // UUID.fromString 编码要求 uuidRepresentation=STANDARD(Java 驱动默认 UNSPECIFIED,编码 java.util.UUID 时抛错)。
+                _ = head.Append("\nMongoClient client = MongoClients.create(MongoClientSettings.builder()\n")
+                    .Append(Pad(1)).Append(".applyConnectionString(new ConnectionString(").Append(Escape(ConnectionString)).Append("))\n")
+                    .Append(Pad(1)).Append(".uuidRepresentation(UuidRepresentation.STANDARD)\n")
+                    .Append(Pad(1)).Append(".build());\n");
+            }
+            else
+            {
+                _ = head.Append("\nMongoClient client = MongoClients.create(").Append(Escape(ConnectionString)).Append(");\n");
+            }
             _ = head.Append("MongoDatabase database = client.getDatabase(").Append(Escape(Op.Database)).Append(");\n");
             if (Op.Collection is { } c)
             {
@@ -1235,7 +1352,7 @@ public static class CodeExport
                 case BsonType.Int64:
                     return value.AsInt64.ToString(CultureInfo.InvariantCulture) + "L";
                 case BsonType.Double:
-                    return Number(value.AsDouble);
+                    return DoubleLiteral(value.AsDouble, "Double.NaN", "Double.POSITIVE_INFINITY", "Double.NEGATIVE_INFINITY");
                 case BsonType.Decimal128:
                     _ = Imports.Add("java.math.BigDecimal");
                     _ = Imports.Add("org.bson.types.Decimal128");
@@ -1247,6 +1364,9 @@ public static class CodeExport
                 case BsonType.ObjectId:
                     _ = Imports.Add("org.bson.types.ObjectId");
                     return $"new ObjectId({Escape(value.AsObjectId.ToString())})";
+                case BsonType.DateTime when !Representable(value):
+                    _ = Imports.Add("java.util.Date");
+                    return $"new Date({Millis(value).ToString(CultureInfo.InvariantCulture)}L)";
                 case BsonType.DateTime:
                     _ = Imports.Add("java.time.Instant");
                     _ = Imports.Add("java.util.Date");
@@ -1256,9 +1376,31 @@ public static class CodeExport
                     return $"new BsonRegularExpression({Escape(value.AsBsonRegularExpression.Pattern)}, {Escape(value.AsBsonRegularExpression.Options)})";
                 case BsonType.Binary when value.AsBsonBinaryData.SubType is BsonBinarySubType.UuidStandard:
                     _ = Imports.Add("java.util.UUID");
+                    UsesUuid = true;
                     return $"UUID.fromString({Escape(value.AsBsonBinaryData.ToGuid().ToString())})";
+                case BsonType.Binary:
+                    _ = Imports.Add("java.util.Base64");
+                    _ = Imports.Add("org.bson.types.Binary");
+                    return $"new Binary((byte) {(int)value.AsBsonBinaryData.SubType}, Base64.getDecoder().decode({Escape(Base64(value))}))";
+                case BsonType.Timestamp:
+                    _ = Imports.Add("org.bson.BsonTimestamp");
+                    return $"new BsonTimestamp({value.AsBsonTimestamp.Timestamp}, {value.AsBsonTimestamp.Increment})";
+                case BsonType.MinKey:
+                    _ = Imports.Add("org.bson.types.MinKey");
+                    return "new MinKey()";
+                case BsonType.MaxKey:
+                    _ = Imports.Add("org.bson.types.MaxKey");
+                    return "new MaxKey()";
+                case BsonType.JavaScript:
+                    _ = Imports.Add("org.bson.types.Code");
+                    return $"new Code({Escape(value.AsBsonJavaScript.Code)})";
+                case BsonType.JavaScriptWithScope:
+                    _ = Imports.Add("org.bson.types.CodeWithScope");
+                    return $"new CodeWithScope({Escape(value.AsBsonJavaScriptWithScope.Code)}, {Lit(value.AsBsonJavaScriptWithScope.Scope, level)})";
+                case BsonType.Symbol:
+                    return Escape(value.AsBsonSymbol.Name);
                 default:
-                    return Escape(value.ToString() ?? "");
+                    return $"null /* {value.BsonType}: no literal */";
             }
         }
     }

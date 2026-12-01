@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using Avalonia.Controls;
 using VelaShell.Plugin.DockerPanel.Docker;
@@ -121,7 +122,14 @@ public sealed class ComposePageViewModel : PageViewModel
     private readonly LineBuffer<OutputLine> _output;
     private readonly LineBuffer<OutputLine> _logs;
     // 服务列表里没有的日志来源(已删掉的容器、一次性任务),各自也要一个稳定的颜色序号。
-    private readonly Dictionary<string, int> _extraSources = [];
+    // 它在读日志流的线程上被写,在 UI 线程上被清 —— 所以是并发字典。
+    private readonly ConcurrentDictionary<string, int> _extraSources = new(StringComparer.Ordinal);
+    // 服务名 / 容器名 → 颜色序号的不可变快照。每次服务列表变了在 UI 线程上整份换掉;
+    // 读日志流的线程只读这份快照,不去枚举 UI 线程随时在改的 Services。
+    private IReadOnlyDictionary<string, int> _sourceIndex = new Dictionary<string, int>();
+    private int _extraNext;
+    // 按路径打开 / 新建出来的项目。compose ls 只列"起过的"项目,刷新时不能把它们冲掉。
+    private readonly Dictionary<string, ComposeProject> _manualProjects = new(StringComparer.Ordinal);
     private int _lastExitCode;
 
     /// <summary>当前页签。</summary>
@@ -285,7 +293,7 @@ public sealed class ComposePageViewModel : PageViewModel
     public override string Title => "Compose";
 
     /// <summary>项目。</summary>
-    public ObservableCollection<ComposeProject> Projects { get; } = [];
+    public KeyedCollection<ComposeProject> Projects { get; } = new(static p => p.Name);
 
     /// <summary>选中项目的服务。</summary>
     public ObservableCollection<ComposeService> Services { get; } = [];
@@ -460,11 +468,25 @@ public sealed class ComposePageViewModel : PageViewModel
                 ? await compose.ListProjectsAsync(cancellationToken).ConfigureAwait(true)
                 : [];
             string? keep = Selected?.Name;
-            Projects.Clear();
-            foreach (ComposeProject? project in projects.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase))
+            // 当前选中的项目即使从 compose ls 里消失了(刚 down 掉),也留在列表里 ——
+            // 否则右侧还开着它的 compose.yaml(也许还有没保存的修改),左边却找不到它。
+            if (Selected is { } current && projects.All(p => p.Name != current.Name))
             {
-                Projects.Add(project);
+                _manualProjects.TryAdd(current.Name, current);
             }
+            // 按 key 就地合并,而不是 Clear + Add:那会把按路径打开的项目冲掉,
+            // 每来一条容器事件,选中项都会变成一个不在列表里的孤儿。
+            Dictionary<string, ComposeProject> merged = new(StringComparer.Ordinal);
+            foreach (ComposeProject project in projects)
+            {
+                merged[project.Name] = project;
+            }
+            foreach ((string name, ComposeProject project) in _manualProjects)
+            {
+                // compose ls 认得它了(起过了)就以 ls 的为准 —— 状态串是真的。
+                merged.TryAdd(name, project);
+            }
+            Projects.MergeReplacing([.. merged.Values.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase)]);
             LoadedOnce = true;
             OnPropertyChanged(nameof(IsEmpty));
             if (keep is not null && Projects.FirstOrDefault(p => p.Name == keep) is { } same)
@@ -486,11 +508,16 @@ public sealed class ComposePageViewModel : PageViewModel
     /// <inheritdoc />
     public override void Reset()
     {
+        // 先掐掉上一台主机的 compose logs -f:不掐的话它会继续往新主机的日志页里写。
+        CancelLogs();
         Projects.Clear();
+        _manualProjects.Clear();
         Services.Clear();
+        PublishSourceIndex();
         _output.Clear();
         _logs.Clear();
         _extraSources.Clear();
+        Volatile.Write(ref _extraNext, 0);
         Selected = null;
         Yaml = "";
         _originalYaml = "";
@@ -524,6 +551,7 @@ public sealed class ComposePageViewModel : PageViewModel
         _logs.Clear();
         // 换项目就换一组服务,旧的颜色序号留着只会让新项目的颜色对不上名字。
         _extraSources.Clear();
+        Volatile.Write(ref _extraNext, 0);
         Tab = ComposeTab.Yaml;
         await LoadServicesAsync(project, Shell.Lifetime).ConfigureAwait(true);
         await LoadYamlAsync(project).ConfigureAwait(true);
@@ -694,8 +722,9 @@ public sealed class ComposePageViewModel : PageViewModel
         {
             return;
         }
-        _logsCts = CancellationTokenSource.CreateLinkedTokenSource(Shell.Lifetime);
-        CancellationToken token = _logsCts.Token;
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(Shell.Lifetime);
+        _logsCts = cts;
+        CancellationToken token = cts.Token;
         LogsFollowing = true;
         string tail = Shell.Settings.LogTail;
         _ = Task.Run(async () =>
@@ -703,7 +732,14 @@ public sealed class ComposePageViewModel : PageViewModel
             try
             {
                 _ = await compose.FollowLogsAsync(project, tail == "all" ? "all" : tail,
-                    new DirectProgress<ExecOutput>(output => _logs.Add(MergedLine(output))), token)
+                    new DirectProgress<ExecOutput>(output =>
+                    {
+                        // 被掐掉之后到达的行不再收:换了项目 / 换了主机,它们属于上一个。
+                        if (!token.IsCancellationRequested)
+                        {
+                            _logs.Add(MergedLine(output));
+                        }
+                    }), token)
                     .ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -711,10 +747,23 @@ public sealed class ComposePageViewModel : PageViewModel
             }
             catch (Exception ex)
             {
-                _logs.Add(new(DateTimeOffset.Now.ToString("HH:mm:ss"),
-                    $"日志流断开:{ex.Message}", true, false));
+                if (!token.IsCancellationRequested)
+                {
+                    _logs.Add(new(DateTimeOffset.Now.ToString("HH:mm:ss"),
+                        $"日志流断开:{ex.Message}", true, false));
+                }
             }
-            Ui.Post(() => LogsFollowing = false);
+            // 只有**这一条**流还是当前那条时才改状态:旧流的收尾晚到,
+            // 会把刚开起来的新流标成"没在跟随"。
+            Ui.Post(() =>
+            {
+                if (ReferenceEquals(_logsCts, cts))
+                {
+                    _logsCts = null;
+                    cts.Dispose();
+                    LogsFollowing = false;
+                }
+            });
         }, token);
     }
 
@@ -727,9 +776,30 @@ public sealed class ComposePageViewModel : PageViewModel
     /// </summary>
     private OutputLine MergedLine(ExecOutput output)
     {
-        (string? source, string? body) = MergedLog.Split(output.Line, IsKnownSource);
+        // 在读流的线程上:只碰不可变快照与并发字典。
+        IReadOnlyDictionary<string, int> index = Volatile.Read(ref _sourceIndex);
+        (string? source, string? body) = MergedLog.Split(output.Line,
+            name => index.ContainsKey(name) || _extraSources.ContainsKey(name));
         return new(DateTimeOffset.Now.ToString("HH:mm:ss"), body,
-            output.Stream == ExecStream.StandardError, false, source, SourceIndex(source));
+            output.Stream == ExecStream.StandardError, false, source, SourceIndex(index, source));
+    }
+
+    /// <summary>
+    /// 按当前服务列表发布一份"名字 → 颜色序号"的快照。只在 UI 线程上调用(服务列表变了之后)。
+    /// <para>
+    /// compose logs 的前缀有时是服务名、有时是容器名(取决于 compose 的版本与
+    /// <c>container_name</c> 有没有写),两个都登记。
+    /// </para>
+    /// </summary>
+    private void PublishSourceIndex()
+    {
+        Dictionary<string, int> index = new(StringComparer.Ordinal);
+        for (int i = 0; i < Services.Count; i++)
+        {
+            _ = index.TryAdd(Services[i].Service, i);
+            _ = index.TryAdd(Services[i].Name, i);
+        }
+        Volatile.Write(ref _sourceIndex, index);
     }
 
     /// <summary>
@@ -739,49 +809,38 @@ public sealed class ComposePageViewModel : PageViewModel
     /// <c>container_name</c> 有没有写),两个都认。
     /// </para>
     /// </summary>
-    private bool IsKnownSource(string name)
-    {
-        foreach (ComposeService service in Services)
-        {
-            if (service.Service == name || service.Name == name)
-            {
-                return true;
-            }
-        }
-        return _extraSources.ContainsKey(name);
-    }
-
-    private int SourceIndex(string source)
+    private int SourceIndex(IReadOnlyDictionary<string, int> index, string source)
     {
         if (source.Length == 0)
         {
             return 0;
         }
-        for (int i = 0; i < Services.Count; i++)
+        if (index.TryGetValue(source, out int known))
         {
-            if (Services[i].Service == source || Services[i].Name == source)
-            {
-                return i;
-            }
+            return known;
         }
-        // 服务列表里没有的来源(还没刷新到的、一次性任务),各自也要一个稳定的序号。
-        if (!_extraSources.TryGetValue(source, out int extra))
-        {
-            extra = Services.Count + _extraSources.Count;
-            _extraSources[source] = extra;
-        }
-        return extra;
+        // 服务列表里没有的来源(还没刷新到的、一次性任务),各自也要一个稳定的序号:
+        // 排在全部服务之后,按第一次出现的先后。
+        return _extraSources.GetOrAdd(source, static (_, self) =>
+            Volatile.Read(ref self._sourceIndex).Count + Interlocked.Increment(ref self._extraNext) - 1, this);
     }
 
-    private async Task StopLogsAsync()
+    private Task StopLogsAsync()
+    {
+        CancelLogs();
+        return Task.CompletedTask;
+    }
+
+    /// <summary>掐掉正在跟随的 compose logs(同步完成:Reset 里等不起)。</summary>
+    private void CancelLogs()
     {
         if (_logsCts is not { } cts)
         {
             return;
         }
-        await cts.CancelAsync().ConfigureAwait(true);
-        cts.Dispose();
         _logsCts = null;
+        cts.Cancel();
+        cts.Dispose();
         LogsFollowing = false;
     }
 
@@ -810,7 +869,8 @@ public sealed class ComposePageViewModel : PageViewModel
             Log($"✔ 已创建 {path}");
             _ = Shell.Feedback.Notify(FeedbackKind.Success, "项目已创建",
                 $"{path} —— 改完 compose.yaml 之后按 up -d 起它。");
-            await OpenPathAsync(path).ConfigureAwait(true);
+            // 带上表单里的项目名:骨架里写的就是它,按目录名重新推一遍可能对不上。
+            await OpenPathAsync(path, form.ProjectName).ConfigureAwait(true);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -830,6 +890,7 @@ public sealed class ComposePageViewModel : PageViewModel
         {
             Services.Add(service);
         }
+        PublishSourceIndex();
     }
 
     private async Task LoadYamlAsync(ComposeProject project)
@@ -1035,19 +1096,53 @@ public sealed class ComposePageViewModel : PageViewModel
     /// <summary>把一个 compose 文件加进项目列表并选中它。</summary>
     private async Task OpenPathAsync(string filePath, string? projectName = null)
     {
-        // compose 的项目名默认取项目目录名 —— 与 compose 自己的规则一致,
-        // 不一致的话面板起的容器会带上一个和命令行不同的前缀。
-        string directory = filePath[..Math.Max(0, filePath.LastIndexOf('/'))];
-        string name = projectName is { Length: > 0 } given
-            ? given
-            : directory[(directory.LastIndexOf('/') + 1)..];
-        var project = new ComposeProject(name, "(未起过)", filePath);
-        if (Projects.All(p => p.PrimaryFile != filePath))
+        string name = projectName is { Length: > 0 } given ? given.Trim() : DeriveProjectName(filePath);
+        if (name.Length == 0)
         {
-            Projects.Add(project);
+            Shell.Feedback.Status(FeedbackKind.Warning, $"从 {filePath} 推不出项目名 —— 请在表单里填一个。");
+            return;
+        }
+        // 同一个文件已经在列表里(compose ls 列出来的,或者之前打开过)就直接选它。
+        ComposeProject project = Projects.FirstOrDefault(p => p.PrimaryFile == filePath)
+                                 ?? Projects.FirstOrDefault(p => p.Name == name)
+                                 ?? new ComposeProject(name, "(未起过)", filePath);
+        if (!Projects.Contains(project))
+        {
+            // 记下来:compose ls 只列起过的项目,下一次刷新不能把它冲掉。
+            _manualProjects[project.Name] = project;
+            int at = 0;
+            while (at < Projects.Count && StringComparer.OrdinalIgnoreCase.Compare(Projects[at].Name, project.Name) < 0)
+            {
+                at++;
+            }
+            Projects.Insert(at, project);
         }
         await SelectAsync(project).ConfigureAwait(true);
         OnPropertyChanged(nameof(IsEmpty));
+    }
+
+    /// <summary>
+    /// 按 compose 自己的规则从文件路径推项目名:取所在目录名,转小写,只留字母、数字、<c>-</c> 与 <c>_</c>,
+    /// 去掉开头不是字母数字的部分。
+    /// <para>
+    /// 两种分隔符都认(本机端点上是 <c>D:\stacks\web\compose.yaml</c>):早先只按 <c>/</c> 切,
+    /// Windows 路径推出来是空串,于是下发的是 <c>compose -p ""</c>,当场失败。
+    /// 不归一化的话,目录名里的大写与空格会让 compose 拒绝这个名字,或者起出和命令行不同前缀的容器。
+    /// </para>
+    /// </summary>
+    internal static string DeriveProjectName(string filePath)
+    {
+        string directory = ComposePath.DirectoryOf(filePath);
+        string segment = directory == filePath.TrimEnd('/', '\\') ? "" : ComposePath.LastSegment(directory);
+        var sb = new System.Text.StringBuilder(segment.Length);
+        foreach (char c in segment.ToLowerInvariant())
+        {
+            if (char.IsAsciiLetterOrDigit(c) || ((c is '-' or '_') && sb.Length > 0))
+            {
+                _ = sb.Append(c);
+            }
+        }
+        return sb.ToString();
     }
 }
 
@@ -1098,7 +1193,7 @@ public sealed class OpenComposeForm : PanelForm
                 return explicitName;
             }
             // 项目名默认取**文件所在目录**的名字 —— compose 自己也是这么推的。
-            return ComposePath.LastSegment(ComposePath.DirectoryOf(FilePath));
+            return ComposePageViewModel.DeriveProjectName(FilePath);
         }
     }
 
@@ -1172,7 +1267,7 @@ public sealed class NewComposeProjectForm : PanelForm
     public string Directory => _directory.Value.Trim();
 
     /// <summary>项目名。</summary>
-    public string ProjectName => _name.Value.Trim() is { Length: > 0 } explicitName ? explicitName : ComposePath.LastSegment(Directory);
+    public string ProjectName => _name.Value.Trim() is { Length: > 0 } explicitName ? explicitName : ComposePageViewModel.DeriveProjectName(ComposePath.Combine(Directory, "compose.yaml"));
 
     /// <summary>骨架内容。注释里写清下一步该干什么,而不是丢一个空文件给用户。</summary>
     public static string Skeleton(string projectName) =>

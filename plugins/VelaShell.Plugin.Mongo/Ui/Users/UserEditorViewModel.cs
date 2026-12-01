@@ -23,6 +23,7 @@ internal sealed class UserEditorViewModel : ObservableObject, IDisposable
 
     // 新用户默认建在 admin:那是认证库的惯例,应用连接串里 authSource=admin 也是驱动的默认。
     private string _password = "";
+    private string _passwordConfirm = "";
     private bool _revealPassword;
     private MechanismOption _mechanism;
     private string _clientSource = "";
@@ -60,7 +61,9 @@ internal sealed class UserEditorViewModel : ObservableObject, IDisposable
         CopyCommandsCommand = new(() => Owner.Workspace.CopyAsync(string.Join(Environment.NewLine, Commands.Select(static c => c.Shell))));
         GenerateCommand = new(() =>
         {
-            Password = UserAdmin.GeneratePassword();
+            string generated = UserAdmin.GeneratePassword();
+            Password = generated;
+            PasswordConfirm = generated;
             RevealPassword = true;
             PasswordGenerated = true;
         });
@@ -179,10 +182,28 @@ internal sealed class UserEditorViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _password, value))
             {
                 PasswordGenerated = false;
+                RaisePropertyChanged(nameof(PasswordMismatch));
                 OnChanged();
             }
         }
     }
+
+    /// <summary>密码再输一遍(与重置密码对话框一样:掩码框里打错一个字符,建出来的账号就没人登得上)。</summary>
+    public string PasswordConfirm
+    {
+        get => _passwordConfirm;
+        set
+        {
+            if (SetProperty(ref _passwordConfirm, value))
+            {
+                RaisePropertyChanged(nameof(PasswordMismatch));
+                OnChanged();
+            }
+        }
+    }
+
+    /// <summary>确认框已经填了、但与密码不一致(标红)。</summary>
+    public bool PasswordMismatch => _passwordConfirm.Length > 0 && !string.Equals(_password, _passwordConfirm, StringComparison.Ordinal);
 
     /// <summary>明文显示密码。</summary>
     public bool RevealPassword
@@ -364,7 +385,13 @@ internal sealed class UserEditorViewModel : ObservableObject, IDisposable
             {
                 return Loc.Format("Users_NameTaken", $"{_newName}@{NewDb}");
             }
-            return _password.Length == 0 ? Loc["Users_NeedPassword"] : "";
+            if (_password.Length == 0)
+            {
+                return Loc["Users_NeedPassword"];
+            }
+            return string.Equals(_password, _passwordConfirm, StringComparison.Ordinal)
+                ? ""
+                : Loc[_passwordConfirm.Length == 0 ? "Users_NeedConfirmPassword" : "Users_PasswordMismatch"];
         }
     }
 
@@ -452,8 +479,10 @@ internal sealed class UserEditorViewModel : ObservableObject, IDisposable
         {
             _newName = "";
             _password = "";
+            _passwordConfirm = "";
             _revealPassword = false;
-            RaisePropertiesChanged(nameof(NewName), nameof(Password), nameof(RevealPassword), nameof(PasswordChar), nameof(DisplayName));
+            RaisePropertiesChanged(nameof(NewName), nameof(Password), nameof(PasswordConfirm), nameof(PasswordMismatch), nameof(RevealPassword),
+                nameof(PasswordChar), nameof(DisplayName));
         }
         Roles.Reset();
         _clientSource = _originalClientSource;

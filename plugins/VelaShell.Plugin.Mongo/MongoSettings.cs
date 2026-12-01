@@ -203,9 +203,24 @@ internal sealed record MongoSettings
             },
             ShowSystemDatabases = request.GetBoolean(KeyShowSystemDatabases),
             JumpSessionId = request.GetString(KeyJumpSession),
-            TrustedThumbprint = request.GetString(KeyTrustedThumbprint)
+            TrustedThumbprint = request.GetString(KeyTrustedThumbprint),
+            ReadPreferenceSet = request.Settings.ContainsKey(KeyReadPreference),
+            AppNameSet = request.Settings.ContainsKey(KeyAppName),
+            ConnectTimeoutSet = request.Settings.ContainsKey(KeyConnectTimeout)
         };
     }
+
+    // 下面三个标记只给 URI 形态用:对话框把默认值存成"没有这个键",所以"键在"就是用户在表单里改过。
+    // URI 里写了 readPreference / appName / connectTimeoutMS 时,表单没改过就听 URI 的。
+
+    /// <summary>读偏好是用户在表单里显式设的(不是默认值)。</summary>
+    public bool ReadPreferenceSet { get; init; }
+
+    /// <summary>appName 是用户在表单里显式设的。</summary>
+    public bool AppNameSet { get; init; }
+
+    /// <summary>连接超时是用户在表单里显式设的。</summary>
+    public bool ConnectTimeoutSet { get; init; }
 
     private static bool? ExplicitBool(WorkspaceConnectRequest request, string key) =>
         request.Settings.TryGetValue(key, out string? raw) && bool.TryParse(raw, out bool parsed) ? parsed : null;

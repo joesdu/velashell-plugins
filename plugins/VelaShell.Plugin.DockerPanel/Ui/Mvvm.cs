@@ -198,35 +198,116 @@ public sealed class KeyedCollection<T>(Func<T, string> keySelector) : Observable
     /// </summary>
     /// <param name="snapshot">新快照(顺序即目标顺序)。</param>
     /// <param name="update">把新数据合并进旧实例。</param>
-    public void Merge(IReadOnlyList<T> snapshot, Action<T, T> update)
-    {
-        Dictionary<string, T> existing = [];
-        foreach (T? item in this)
+    public void Merge(IReadOnlyList<T> snapshot, Action<T, T> update) =>
+        MergeCore(snapshot, (current, incoming) =>
         {
-            existing[keySelector(item)] = item;
+            update(current, incoming);
+            return current;
+        });
+
+    /// <summary>
+    /// 与 <see cref="Merge" /> 同一套就地合并,但给不可变的项用:同 key 而内容变了的项
+    /// **换成新实例**(一次 Replace 通知),内容没变的保留原实例。
+    /// </summary>
+    /// <param name="snapshot">新快照(顺序即目标顺序)。</param>
+    public void MergeReplacing(IReadOnlyList<T> snapshot) =>
+        MergeCore(snapshot, static (current, incoming) =>
+            EqualityComparer<T>.Default.Equals(current, incoming) ? current : incoming);
+
+    /// <summary>
+    /// 合并的本体。
+    /// <para>
+    /// 先删掉消失的项,再从前往后对齐 —— 顺序不变时(绝大多数刷新都是这样)每一项都是
+    /// "原地就是它",整轮 O(n)。早先的写法边插边找(每项一次 <c>IndexOf</c>),
+    /// 而插入与移动会让后面的下标全部漂移,几百行的列表每次刷新都是 O(n²)。
+    /// </para>
+    /// </summary>
+    private void MergeCore(IReadOnlyList<T> snapshot, Func<T, T, T> resolve)
+    {
+        HashSet<string> incomingKeys = new(snapshot.Count);
+        foreach (T item in snapshot)
+        {
+            _ = incomingKeys.Add(keySelector(item));
+        }
+        for (int i = Count - 1; i >= 0; i--)
+        {
+            if (!incomingKeys.Contains(keySelector(this[i])))
+            {
+                RemoveAt(i);
+            }
         }
         for (int i = 0; i < snapshot.Count; i++)
         {
-            T? incoming = snapshot[i];
+            T incoming = snapshot[i];
             string key = keySelector(incoming);
-            if (existing.TryGetValue(key, out T? current))
+            int at = -1;
+            // 已经对齐的前缀不必再看:要找的那一项只可能在 i 及其之后。
+            for (int j = i; j < Count; j++)
             {
-                update(current, incoming);
-                int at = IndexOf(current);
-                if (at != i && at >= 0)
+                if (keySelector(this[j]) == key)
                 {
-                    Move(at, i);
+                    at = j;
+                    break;
                 }
-                _ = existing.Remove(key);
             }
-            else
+            if (at < 0)
             {
                 Insert(i, incoming);
+                continue;
+            }
+            if (at != i)
+            {
+                Move(at, i);
+            }
+            T current = this[i];
+            T resolved = resolve(current, incoming);
+            if (!ReferenceEquals(resolved, current))
+            {
+                this[i] = resolved;
             }
         }
-        foreach (T? stale in existing.Values)
+        // 快照里有重复 key 时,多出来的旧项会剩在尾巴上。
+        while (Count > snapshot.Count)
         {
-            _ = Remove(stale);
+            RemoveAt(Count - 1);
         }
+    }
+}
+
+/// <summary>
+/// 把"从任何线程来的、很密的界面更新请求"压成每个间隔最多一次。
+/// <para>
+/// 拉取 / 推送 / 导入的进度帧一秒能来上百条,每条一次 <see cref="Ui.Post" /> 就是上百次调度、
+/// 上百次布局 —— 而人眼只需要每 100ms 看到一次新数字。
+/// </para>
+/// </summary>
+/// <param name="action">在 UI 线程上执行的更新。</param>
+/// <param name="interval">最短间隔。</param>
+public sealed class UiThrottle(Action action, TimeSpan interval)
+{
+    private int _queued;
+
+    /// <summary>用默认的 100ms 间隔。</summary>
+    public UiThrottle(Action action) : this(action, TimeSpan.FromMilliseconds(100))
+    {
+    }
+
+    /// <summary>请求一次更新。已经排着一次时什么都不做。可以从任何线程调用。</summary>
+    public void Request()
+    {
+        if (Interlocked.Exchange(ref _queued, 1) != 0)
+        {
+            return;
+        }
+        _ = Task.Delay(interval).ContinueWith(_ => Ui.Post(Run), TaskScheduler.Default);
+    }
+
+    /// <summary>立刻在 UI 线程上执行一次(收尾时用,免得最后那一帧要再等一个间隔)。</summary>
+    public void Flush() => Ui.Post(Run);
+
+    private void Run()
+    {
+        Volatile.Write(ref _queued, 0);
+        action();
     }
 }

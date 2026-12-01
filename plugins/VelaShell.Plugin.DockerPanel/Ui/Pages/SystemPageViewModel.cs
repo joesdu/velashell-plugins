@@ -174,6 +174,9 @@ public sealed class SystemPageViewModel : PageViewModel
         _usage = null;
         _info = null;
         _version = null;
+        _hostDiskUnavailable = false;
+        HostDiskText = "";
+        OnPropertyChanged(nameof(HostDiskText));
         Stats.Clear();
         DiskRows.Clear();
         Segments.Clear();
@@ -226,25 +229,41 @@ public sealed class SystemPageViewModel : PageViewModel
     /// </summary>
     private async Task LoadHostDiskAsync(DockerClient client, CancellationToken cancellationToken)
     {
+        // 探过一次不行就不再探(换了端点才重来):Docker Root Dir 是**宿主**上的路径,
+        // 在借来的容器里多半根本不存在(ENOENT)。每次刷新都再跑一遍,只是每次白开一个 exec ——
+        // 早先它还会引来一串 exec_* 事件,再触发刷新,成了环。
+        if (_hostDiskUnavailable || FirstRunningContainerId is not { } containerId)
+        {
+            return;
+        }
         string root = _info?.DockerRootDir is { Length: > 0 } dir ? dir : "/var/lib/docker";
         try
         {
             ExecCapture result = await client
-                .ExecCaptureAsync(FirstRunningContainerId ?? "", ["/bin/sh", "-c", $"df -PB1 {Sh.Quote(root)}"],
+                .ExecCaptureAsync(containerId, ["/bin/sh", "-c", $"df -PB1 {Sh.Quote(root)} 2>/dev/null"],
                     cancellationToken: cancellationToken)
                 .ConfigureAwait(true);
             if (result.ExitCode != 0 || ParseDf(result.StandardOutput) is not var (total, used))
             {
+                _hostDiskUnavailable = true;
                 return;
             }
             HostDiskText = $"宿主盘 {Humanize.Bytes(total)} 中已用 {Humanize.Bytes(used)}";
             OnPropertyChanged(nameof(HostDiskText));
         }
-        catch (Exception)
+        catch (OperationCanceledException)
         {
-            // 没有可借的容器、镜像里没有 df、路径不存在 —— 三种都很常见,都不值得报。
+            // 页面刷新被取消,不代表这条路走不通 —— 下次再试。
+        }
+        catch (Exception ex)
+        {
+            // 镜像里没有 sh / df、路径不存在 —— 都很常见,都不值得报,也不值得每次刷新再撞一次。
+            _hostDiskUnavailable = true;
+            Shell.Context.Log.Debug($"host disk probe failed: {ex.Message}");
         }
     }
+
+    private bool _hostDiskUnavailable;
 
     /// <summary>借一个正在跑的容器来执行 df —— 面板没有"在宿主上执行命令"的通道。</summary>
     private string? FirstRunningContainerId =>
@@ -390,7 +409,7 @@ public sealed class SystemPageViewModel : PageViewModel
         {
             return;
         }
-        await RunPruneAsync("清理已停止容器", () => client.PruneContainersAsync(Shell.Lifetime)).ConfigureAwait(true);
+        await RunPruneAsync("清理已停止容器", ct => client.PruneContainersAsync(ct)).ConfigureAwait(true);
     }
 
     private async Task PruneBuildCacheAsync()
@@ -418,7 +437,7 @@ public sealed class SystemPageViewModel : PageViewModel
         {
             return;
         }
-        await RunPruneAsync("清理构建缓存", () => client.PruneBuildCacheAsync(false, Shell.Lifetime)).ConfigureAwait(true);
+        await RunPruneAsync("清理构建缓存", ct => client.PruneBuildCacheAsync(false, ct)).ConfigureAwait(true);
     }
 
     private async Task PruneAllAsync(bool withVolumes)
@@ -467,14 +486,14 @@ public sealed class SystemPageViewModel : PageViewModel
         {
             return;
         }
-        await RunPruneAsync(withVolumes ? "全部清理(含卷)" : "全部清理", async () =>
+        await RunPruneAsync(withVolumes ? "全部清理(含卷)" : "全部清理", async ct =>
         {
-            PruneReport containers = await client.PruneContainersAsync(Shell.Lifetime).ConfigureAwait(false);
-            PruneReport images = await client.PruneImagesAsync(false, Shell.Lifetime).ConfigureAwait(false);
-            PruneReport networks = await client.PruneNetworksAsync(Shell.Lifetime).ConfigureAwait(false);
-            PruneReport cache = await client.PruneBuildCacheAsync(true, Shell.Lifetime).ConfigureAwait(false);
+            PruneReport containers = await client.PruneContainersAsync(ct).ConfigureAwait(false);
+            PruneReport images = await client.PruneImagesAsync(false, ct).ConfigureAwait(false);
+            PruneReport networks = await client.PruneNetworksAsync(ct).ConfigureAwait(false);
+            PruneReport cache = await client.PruneBuildCacheAsync(true, ct).ConfigureAwait(false);
             PruneReport volumes = withVolumes
-                ? await client.PruneVolumesAsync(Shell.Lifetime).ConfigureAwait(false)
+                ? await client.PruneVolumesAsync(ct).ConfigureAwait(false)
                 : new PruneReport();
             return new PruneReport
             {
@@ -489,19 +508,25 @@ public sealed class SystemPageViewModel : PageViewModel
         }).ConfigureAwait(true);
     }
 
-    private async Task RunPruneAsync(string title, Func<Task<PruneReport>> action)
+    private async Task RunPruneAsync(string title, Func<CancellationToken, Task<PruneReport>> action)
     {
         PanelTask task = Shell.Tasks.Start("Docker.broom", title, indeterminate: true);
+        // 任务中心里的取消要真的能停下后面那几步(全部清理是五个请求串着跑的)。
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Shell.Lifetime, task.Token);
         try
         {
-            PruneReport report = await action().ConfigureAwait(true);
+            PruneReport report = await action(cts.Token).ConfigureAwait(true);
             task.Finish(PanelTaskState.Succeeded, "完成",
                 $"删除 {report.DeletedCount} 项 · 回收 {Humanize.Bytes(report.SpaceReclaimed)}");
             _ = Shell.Feedback.Notify(FeedbackKind.Success, $"{title} 完成",
                 $"删除 {report.DeletedCount} 项 · 回收 {Humanize.Bytes(report.SpaceReclaimed)}");
             await RefreshAsync(Shell.Lifetime).ConfigureAwait(true);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
+        {
+            task.Finish(PanelTaskState.Cancelled, "已取消");
+        }
+        catch (Exception ex)
         {
             task.Finish(PanelTaskState.Failed, "失败", ex.Message);
             Shell.Feedback.ReportError(title, ex);

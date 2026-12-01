@@ -130,7 +130,16 @@ internal sealed class MongoConnector(IPluginContext context, Loc loc)
         return ConnectionProbe.ProbeAsync(request, Loc, (ex, s) => Translate(ex, profile.ToRequest(""), s).Message, openTunnel, progress, cancellationToken);
     }
 
-    /// <summary>SRV 没有跳板可走:它靠 DNS 解析出一组成员,一条本地转发只通得到其中一台。</summary>
+    /// <summary>连接串是 <c>mongodb+srv://</c>(URI 形态下"主机"一栏的写法)。</summary>
+    /// <param name="host">"主机"一栏。</param>
+    /// <returns>是不是 SRV 连接串。</returns>
+    internal static bool IsSrvUri(string host) =>
+        host.TrimStart().StartsWith("mongodb+srv://", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// SRV 没有跳板可走:它靠 DNS 解析出一组成员,一条本地转发只通得到其中一台。
+    /// URI 形态写的 <c>mongodb+srv://</c> 仍返回 true —— 开转发那一步会以 <c>Conn_SshNoSrv</c> 拒绝,而不是悄悄绕过跳板直连。
+    /// </summary>
     /// <param name="settings">设置。</param>
     /// <returns>要不要建转发。</returns>
     public static bool UsesTunnel(MongoSettings settings) =>
@@ -138,6 +147,12 @@ internal sealed class MongoConnector(IPluginContext context, Loc loc)
 
     private async Task<IMongoTunnel> OpenTunnelAsync(MongoProfile profile, WorkspaceConnectRequest request, MongoSettings settings, CancellationToken cancellationToken)
     {
+        // URI 形态里写的 mongodb+srv:// 与 SRV 形态同理走不了跳板;但用户明确配了跳板,
+        // 悄悄改成直连会绕过跳板 —— 报清楚原因(连接失败卡片 / 测试的 SSH 一步)。
+        if (settings.Topology == MongoTopology.Uri && IsSrvUri(request.Host))
+        {
+            throw new NotSupportedException(Loc["Conn_SshNoSrv"]);
+        }
         (string host, int port) = SshTunnel.TargetOf(request, settings);
         string name = profile.Name.Length > 0 ? profile.Name : $"{host}:{port}";
         return await SshTunnel.OpenAsync(context, settings.JumpSessionId, host, port,

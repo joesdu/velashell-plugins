@@ -22,8 +22,49 @@ public sealed partial class DockerClient : IAsyncDisposable
     /// <summary>一次性请求的默认时限。流式请求不受它约束。</summary>
     private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// "不设时限,只认取消令牌"。传给请求原语的 <c>timeout</c> 参数时,
+    /// 请求同时改走长连接池(见下面的连接预算)—— 一条要跑几分钟的 prune
+    /// 不该占着短请求池里的一个位子。
+    /// </summary>
+    internal static readonly TimeSpan NoTimeout = Timeout.InfiniteTimeSpan;
+
+    // ─────────────────────────── 连接预算 ───────────────────────────
+    //
+    // 隧道配额是**每插件 16 条**(宿主强制,超了 ConnectAsync 直接失败)。分三块:
+    //
+    //   短请求池   RequestConnections    = 4   列表、inspect、启停、统计快照 ……
+    //   长连接池   LongLivedConnections  = 10  事件流 1 + 详情统计流 1
+    //                                          + 跟随日志 MaxFollowStreams(6)
+    //                                          + 传输 2(拉取 / 推送 / 导入导出 / 整包下载、慢请求)
+    //   直连       16 − 4 − 10           = 2   exec 劫持连接(控制台一条 + ls / which 之类一条)
+    //
+    // 以前两类共用一个 6 条的池:事件流 + 统计流 + 几条跟随日志一占满,
+    // 多出来的日志源永远开不起来,普通请求排队排到 30 秒超时、被报成"daemon 连不上"。
+    // 分池之后,长连接再多也只在自己那一池里排队,短请求永远有位子。
+
+    /// <summary>
+    /// 同时跟随(<c>follow=1</c>)的日志源上限。界面必须按它封顶 ——
+    /// 超出的那几条会在长连接池里排队,表现为"加了日志源但一直没有输出"。
+    /// </summary>
+    public const int MaxFollowStreams = 6;
+
+    /// <summary>短请求池的连接数。</summary>
+    private const int RequestConnections = 4;
+
+    /// <summary>长连接池的连接数:事件 1 + 统计 1 + 跟随日志 + 传输 2。</summary>
+    private const int LongLivedConnections = 1 + 1 + MaxFollowStreams + 2;
+
+    /// <summary>每插件的隧道配额(宿主规定)。</summary>
+    internal const int TunnelQuota = 16;
+
+    /// <summary>留给 exec 劫持连接(不经连接池)的条数。</summary>
+    internal const int DirectConnections = TunnelQuota - RequestConnections - LongLivedConnections;
+
     private readonly SocketsHttpHandler _handler;
     private readonly HttpClient _http;
+    private readonly SocketsHttpHandler _streamHandler;
+    private readonly HttpClient _streamHttp;
     private bool _disposed;
 
     /// <summary>按端点建一个客户端。</summary>
@@ -31,27 +72,36 @@ public sealed partial class DockerClient : IAsyncDisposable
     {
         Endpoint = endpoint;
         Transport = transport;
-        _handler = new SocketsHttpHandler
-        {
-            ConnectCallback = async (_, ct) => await transport.ConnectAsync(ct).ConfigureAwait(false),
-            // 连接池要留出余量:隧道配额是每插件 16 条,而事件流、每条跟随中的日志与统计
-            // 各自长期占一条。池子开太大,真正要紧的那几条流就开不出来了。
-            MaxConnectionsPerServer = 6,
-            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
-            // 隧道自己会随 SSH 会话一起断,不需要再叠一层生存期轮转。
-            PooledConnectionLifetime = Timeout.InfiniteTimeSpan,
-            AllowAutoRedirect = false,
-            UseCookies = false,
-            UseProxy = false
-        };
-        _http = new HttpClient(_handler, disposeHandler: false)
+        // 两个池子各管各的连接数(见上面的连接预算)。
+        _handler = CreateHandler(transport, RequestConnections);
+        _http = CreateClient(_handler);
+        _streamHandler = CreateHandler(transport, LongLivedConnections);
+        _streamHttp = CreateClient(_streamHandler);
+    }
+
+    private static SocketsHttpHandler CreateHandler(IDockerTransport transport, int maxConnections) => new()
+    {
+        ConnectCallback = async (_, ct) => await transport.ConnectAsync(ct).ConfigureAwait(false),
+        MaxConnectionsPerServer = maxConnections,
+        PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
+        // 隧道自己会随 SSH 会话一起断,不需要再叠一层生存期轮转。
+        PooledConnectionLifetime = Timeout.InfiniteTimeSpan,
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        UseProxy = false
+    };
+
+    private static HttpClient CreateClient(SocketsHttpHandler handler)
+    {
+        var http = new HttpClient(handler, disposeHandler: false)
         {
             // 主机名是给 Host 头凑数的:对面是一个 socket,不看它。
             BaseAddress = new Uri("http://docker/"),
             // 总时限交给每次调用的取消令牌 —— HttpClient.Timeout 会把流式请求一并掐掉。
             Timeout = Timeout.InfiniteTimeSpan
         };
-        _http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        return http;
     }
 
     /// <summary>这个客户端连的是哪个端点。</summary>
@@ -70,6 +120,8 @@ public sealed partial class DockerClient : IAsyncDisposable
         _disposed = true;
         _http.Dispose();
         _handler.Dispose();
+        _streamHttp.Dispose();
+        _streamHandler.Dispose();
         return ValueTask.CompletedTask;
     }
 
@@ -109,16 +161,25 @@ public sealed partial class DockerClient : IAsyncDisposable
     }
 
     /// <summary>GET 一段 JSON 并反序列化。</summary>
-    internal async Task<T> GetJsonAsync<T>(string path, CancellationToken cancellationToken)
+    internal Task<T> GetJsonAsync<T>(string path, CancellationToken cancellationToken) =>
+        GetJsonAsync<T>(path, DefaultTimeout, cancellationToken);
+
+    /// <summary>GET 一段 JSON 并反序列化,自定时限(<see cref="NoTimeout" /> = 只认取消令牌)。</summary>
+    internal async Task<T> GetJsonAsync<T>(string path, TimeSpan timeout, CancellationToken cancellationToken)
     {
-        using HttpResponseMessage response = await SendAsync(HttpMethod.Get, path, null, cancellationToken).ConfigureAwait(false);
+        using HttpResponseMessage response = await SendAsync(HttpMethod.Get, path, null, cancellationToken, timeout).ConfigureAwait(false);
         return await ReadJsonAsync<T>(response, path, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>GET 一段原始文本(inspect 的完整 JSON 直接给界面看)。</summary>
+    /// <remarks>
+    /// 非 2xx 一样翻成异常 —— 否则 <c>{"message":"No such container"}</c> 会被当成
+    /// inspect 结果摆进详情页,统计快照会把错误体解成一份全零的统计。
+    /// </remarks>
     internal async Task<string> GetStringAsync(string path, CancellationToken cancellationToken)
     {
         using HttpResponseMessage response = await SendAsync(HttpMethod.Get, path, null, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, path, cancellationToken).ConfigureAwait(false);
         return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -130,9 +191,13 @@ public sealed partial class DockerClient : IAsyncDisposable
     }
 
     /// <summary>POST 并反序列化响应。</summary>
-    internal async Task<T> PostJsonAsync<T>(string path, object? body = null, CancellationToken cancellationToken = default)
+    internal Task<T> PostJsonAsync<T>(string path, object? body = null, CancellationToken cancellationToken = default) =>
+        PostJsonAsync<T>(path, body, DefaultTimeout, cancellationToken);
+
+    /// <summary>POST 并反序列化响应,自定时限(<see cref="NoTimeout" /> = 只认取消令牌)。</summary>
+    internal async Task<T> PostJsonAsync<T>(string path, object? body, TimeSpan timeout, CancellationToken cancellationToken)
     {
-        using HttpResponseMessage response = await SendAsync(HttpMethod.Post, path, JsonBody(body), cancellationToken).ConfigureAwait(false);
+        using HttpResponseMessage response = await SendAsync(HttpMethod.Post, path, JsonBody(body), cancellationToken, timeout).ConfigureAwait(false);
         return await ReadJsonAsync<T>(response, path, cancellationToken).ConfigureAwait(false);
     }
 
@@ -154,14 +219,23 @@ public sealed partial class DockerClient : IAsyncDisposable
     /// 发一条**流式**请求:响应头一到就返回,响应体留着慢慢读。
     /// 调用方负责释放返回的 <see cref="HttpResponseMessage" />。
     /// </summary>
+    /// <param name="method">方法。</param>
+    /// <param name="path">路径。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <param name="longLived">
+    /// 是否长连接(事件、跟随日志、统计流、大传输)。长连接走自己的池子,
+    /// 不占短请求的位子;读一个 2 MB 以内的文件这种"流式但很快"的请求传 false。
+    /// </param>
     internal async Task<HttpResponseMessage> OpenStreamAsync(HttpMethod method, string path,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool longLived = true)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         using var request = new HttpRequestMessage(method, path);
         HttpResponseMessage response;
         try
         {
-            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            response = await (longLived ? _streamHttp : _http)
+                             .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -183,21 +257,36 @@ public sealed partial class DockerClient : IAsyncDisposable
 
     private static JsonContent? JsonBody(object? body) => body is null ? null : JsonContent.Create(body, options: DockerJson.Options);
 
+    /// <param name="method">方法。</param>
+    /// <param name="path">路径。</param>
+    /// <param name="content">请求体。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <param name="timeout">
+    /// 时限;null 用 <see cref="DefaultTimeout" />。<see cref="NoTimeout" /> 表示只认取消令牌,
+    /// 并改走长连接池 —— <c>system df</c>、各种 prune、commit、wait 在大机器上要跑几分钟,
+    /// 30 秒一到就报"daemon 没有响应",而 daemon 其实还在干活。
+    /// </param>
     private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path, HttpContent? content,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        TimeSpan limit = timeout ?? DefaultTimeout;
+        bool unbounded = limit == NoTimeout;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(DefaultTimeout);
+        if (!unbounded)
+        {
+            cts.CancelAfter(limit);
+        }
         using var request = new HttpRequestMessage(method, path) { Content = content };
         try
         {
-            return await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false);
+            return await (unbounded ? _streamHttp : _http)
+                         .SendAsync(request, HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             throw new DockerUnreachableException(
-                $"请求 {path} 超过 {DefaultTimeout.TotalSeconds:0} 秒没有响应。", DockerUnreachableReason.Unknown);
+                $"请求 {path} 超过 {limit.TotalSeconds:0} 秒没有响应。", DockerUnreachableReason.Unknown);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

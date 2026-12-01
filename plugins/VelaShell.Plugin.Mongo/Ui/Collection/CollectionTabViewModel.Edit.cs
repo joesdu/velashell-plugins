@@ -14,7 +14,8 @@ internal sealed partial class CollectionTabViewModel
 {
     private HashSet<BsonValue> _trackedIds = [];
     private bool _committing;
-    private DispatcherTimer? _relockTimer;
+    private readonly Queue<EditConflict> _conflicts = new();
+    private bool _conflictOpen;
 
     /// <summary>添加文档(打开文档编辑器)。</summary>
     public RelayCommand AddDocumentCommand { get; private set; } = null!;
@@ -316,7 +317,11 @@ internal sealed partial class CollectionTabViewModel
         Workspace.ShowDialog(new DocumentEditorDialogViewModel(Workspace, Info, copy, OnEditorSavedAsync));
     }
 
-    /// <summary>在文档编辑器中编辑(编辑器直接写服务器;这份文档在这里的暂存随之作废)。</summary>
+    /// <summary>
+    /// 在文档编辑器中编辑(编辑器直接写服务器;这份文档在这里的暂存随之作废)。
+    /// 已有文档的原像给服务器版本、表单内容给「原像 + 暂存」:编辑器的差异因此带着暂存的修改一起提交,
+    /// 而不是只提交在对话框里动过的字段、再把暂存丢掉;乐观并发的 <c>updatedAt</c> 也取服务器上的那个。
+    /// </summary>
     internal void OpenInEditor(CollectionRow row)
     {
         if (!Info.IsEditable)
@@ -324,12 +329,13 @@ internal sealed partial class CollectionTabViewModel
             Workspace.Toast(new() { Title = Loc["Cw_ViewReadOnly"], Kind = ToastKind.Warning });
             return;
         }
-        var document = (BsonDocument)row.Document.DeepClone();
-        Workspace.ShowDialog(new DocumentEditorDialogViewModel(Workspace, Info, document, async saved =>
+        BsonDocument document = row.Original ?? row.Document;
+        BsonDocument? initial = row.Original is not null && !ReferenceEquals(row.Document, row.Original) ? row.Document : null;
+        Workspace.ShowDialog(new DocumentEditorDialogViewModel(Workspace, Info, (BsonDocument)document.DeepClone(), async saved =>
         {
             DiscardDocument(row);
             await OnEditorSavedAsync(saved).ConfigureAwait(true);
-        }));
+        }, initial));
     }
 
     private async Task OnEditorSavedAsync(BsonDocument? saved)
@@ -457,6 +463,13 @@ internal sealed partial class CollectionTabViewModel
     /// </summary>
     internal bool CommitEditor(InlineValueEditor editor, CollectionRow row, string path)
     {
+        BsonValue? before = BsonPath.Get(row.Document, path);
+        // 文本一字没动就不暂存:日期按本地时间格式化、再按本地时间解析回来,在夏令时回拨的那一小时里
+        // 两个 UTC 时刻写出来是同一串字,原样回车会被解析成另一个时刻,凭空暂存一处 +1h 的修改。
+        if (before is not null && string.Equals(editor.Text, editor.InitialText, StringComparison.Ordinal) && BsonKinds.Of(before) == editor.Kind)
+        {
+            return true;
+        }
         BsonValue value;
         if (editor.Text.Length == 0 && editor.Kind != BsonKind.String)
         {
@@ -467,8 +480,7 @@ internal sealed partial class CollectionTabViewModel
             editor.Error = Loc[error ?? "Edit_BadLiteral"];
             return false;
         }
-        BsonValue? current = BsonPath.Get(row.Document, path);
-        if (current is not null && StagedEdit.SameValue(current, value))
+        if (before is not null && StagedEdit.SameValue(before, value))
         {
             return true;
         }
@@ -696,24 +708,52 @@ internal sealed partial class CollectionTabViewModel
         }
     }
 
-    /// <summary>逐份弹冲突对话框(处理完一份再弹下一份)。</summary>
+    /// <summary>
+    /// 逐份弹冲突对话框(处理完一份再弹下一份)。队列在标签页上:处理冲突 1 时的重新提交又撞上冲突(1′),
+    /// 1′ 排到队尾,而不是当场弹出来、再被外层接着弹的冲突 2 顶掉(外壳只有一个对话框槽位)。
+    /// </summary>
     private void ShowConflicts(IReadOnlyList<EditConflict> conflicts)
     {
-        var queue = new Queue<EditConflict>(conflicts);
-        Next();
-
-        void Next()
+        foreach (EditConflict conflict in conflicts)
         {
-            if (queue.TryDequeue(out EditConflict? conflict))
-            {
-                Workspace.ShowDialog(new ConflictDialogViewModel(Workspace, conflict, async resolution =>
-                {
-                    await ResolveConflictAsync(conflict, resolution).ConfigureAwait(true);
-                    Next();
-                }));
-            }
+            _conflicts.Enqueue(conflict);
         }
+        ShowNextConflict();
     }
+
+    private void ShowNextConflict()
+    {
+        if (_conflictOpen || _disposed || !_conflicts.TryDequeue(out EditConflict? conflict))
+        {
+            return;
+        }
+        _conflictOpen = true;
+        var dialog = new ConflictDialogViewModel(Workspace, conflict, async resolution =>
+        {
+            try
+            {
+                await ResolveConflictAsync(conflict, resolution).ConfigureAwait(true);
+            }
+            finally
+            {
+                _conflictOpen = false;
+                ShowNextConflict();
+            }
+        });
+        dialog.Closed += () =>
+        {
+            if (!dialog.IsChosen)
+            {
+                // × / Esc「先不处理」:剩下的也先不弹,修改都留在暂存区,下次提交会再碰到。
+                _conflictOpen = false;
+                _conflicts.Clear();
+            }
+        };
+        Workspace.ShowDialog(dialog);
+    }
+
+    /// <summary>当前排着的冲突(测试看)。</summary>
+    internal int PendingConflictCount => _conflicts.Count + (_conflictOpen ? 1 : 0);
 
     /// <summary>
     /// 冲突的三种出路:放弃我的(撤掉暂存、看服务器版本);覆盖(以服务器版本为新原像、我的修改全保留,再提交);
@@ -788,23 +828,11 @@ internal sealed partial class CollectionTabViewModel
         {
             return;
         }
-        Workspace.Guard.IsReadOnly = false;
-        _relockTimer?.Stop();
-        var timer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(15) };
-        timer.Tick += (_, _) => Relock();
-        _relockTimer = timer;
-        timer.Start();
+        // 计时挂在连接的护栏上:这个标签页关了,到点照样锁回去(到期的提示由会话给)。
+        Workspace.Guard.UnlockFor(UnlockDuration);
         Workspace.Toast(new() { Title = Loc["State_Unlocked"], Kind = ToastKind.Warning });
     }
 
-    private void Relock()
-    {
-        _relockTimer?.Stop();
-        _relockTimer = null;
-        if (!Workspace.Guard.IsReadOnly)
-        {
-            Workspace.Guard.IsReadOnly = true;
-            Workspace.Toast(new() { Title = Loc["State_Relocked"], Kind = ToastKind.Info });
-        }
-    }
+    /// <summary>「解锁写入 15 分钟」的时长。</summary>
+    internal static readonly TimeSpan UnlockDuration = TimeSpan.FromMinutes(15);
 }

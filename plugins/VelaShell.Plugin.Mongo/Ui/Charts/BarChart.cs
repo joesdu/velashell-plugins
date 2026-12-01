@@ -9,7 +9,8 @@ namespace VelaShell.Plugin.Mongo.Ui;
 /// <summary>图表里的一组数据。</summary>
 /// <param name="Name">名字(图例、悬停提示里的那一行)。</param>
 /// <param name="BrushToken">颜色令牌(<c>MongoChart1</c>、<c>VelaShellGreen</c>…)。</param>
-/// <param name="Values">每根柱子的值。</param>
+/// <param name="Values">每根柱子的值。<see cref="double.NaN" /> 表示"这一格没有数据"(画成空位,提示里写「—」),
+/// 与 0(采到了,确实是零)区分开。</param>
 public sealed record ChartSeries(string Name, string BrushToken, IReadOnlyList<double> Values);
 
 /// <summary>
@@ -169,7 +170,7 @@ public sealed class BarChart : Control
         double[] totals = new double[count];
         for (int i = 0; i < count; i++)
         {
-            totals[i] = series.Sum(s => i < s.Values.Count ? Math.Max(0, s.Values[i]) : 0);
+            totals[i] = series.Sum(s => Drawable(s.Values, i));
         }
         (double max, double step) = MaxValue > 0 ? (MaxValue, NiceStep(MaxValue)) : NiceScale(totals.Max());
         Rect plot = Plot;
@@ -210,7 +211,7 @@ public sealed class BarChart : Control
             for (int k = 0; k < series.Count; k++)
             {
                 ChartSeries s = series[k];
-                double v = i < s.Values.Count ? Math.Max(0, s.Values[i]) : 0;
+                double v = Drawable(s.Values, i);
                 double h = max <= 0 ? 0 : plot.Height * Math.Min(v, max) / max;
                 if (h <= 0)
                 {
@@ -268,6 +269,10 @@ public sealed class BarChart : Control
         }
     }
 
+    /// <summary>画柱用的值:越界、负数与 NaN(没数据)都按 0 高 —— <c>Math.Max(0, NaN)</c> 是 NaN,不能直接用。</summary>
+    private static double Drawable(IReadOnlyList<double> values, int i) =>
+        i < values.Count && values[i] is var v && !double.IsNaN(v) ? Math.Max(0, v) : 0;
+
     private void DrawTooltip(DrawingContext context, Typeface typeface, IReadOnlyList<ChartSeries> series, Rect plot, double slot, double origin)
     {
         IBrush primary = ThemeBrushes.Get("VelaTextPrimary", Brushes.White);
@@ -276,7 +281,8 @@ public sealed class BarChart : Control
         foreach (ChartSeries s in series)
         {
             double v = _hover < s.Values.Count ? s.Values[_hover] : 0;
-            lines.Add((s.Name, v.ToString("#,0.##", CultureInfo.InvariantCulture), ThemeBrushes.Get(s.BrushToken, Brushes.SteelBlue)));
+            string text = double.IsNaN(v) ? "—" : v.ToString("#,0.##", CultureInfo.InvariantCulture);
+            lines.Add((s.Name, text, ThemeBrushes.Get(s.BrushToken, Brushes.SteelBlue)));
         }
         string title = Labels is { } labels && _hover < labels.Count ? labels[_hover] : "";
         const double row = 15;

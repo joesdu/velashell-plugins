@@ -13,7 +13,9 @@
 
   <RuleSet ignoreCase="false">
 
-    <Span color="Comment" begin="#" />
+    <!-- # 只在行首或空白之后才开始注释:image: repo/app#tag、http://x/a#b 里的 # 都不是注释。
+         (AvaloniaEdit 对每行做正则匹配,lookbehind 看得到同一行里前面的字符。) -->
+    <Span color="Comment" begin="(?&lt;=^|\s)#" />
 
     <!-- 文档分隔与指令。 -->
     <Rule color="Punctuation">

@@ -150,7 +150,11 @@ internal sealed class XlsxWriter : IDisposable
         {
             XlsxCell cell = cells[i];
             _sheet.WriteStartElement("c", MainNs);
-            _sheet.WriteAttributeString("r", ColumnName(i) + rowRef);
+            // 单元格引用分两段写(列名缓存 + 行号):每格拼一个新字符串在几十万行的导出里是实打实的分配压力。
+            _sheet.WriteStartAttribute("r");
+            _sheet.WriteString(CachedColumnName(i));
+            _sheet.WriteString(rowRef);
+            _sheet.WriteEndAttribute();
             if (cell.Number is { } number)
             {
                 if (cell.Fixed2)
@@ -278,15 +282,28 @@ internal sealed class XlsxWriter : IDisposable
     /// <summary>列号 → 列名(0 → A,26 → AA)。</summary>
     public static string ColumnName(int index)
     {
-        var name = new StringBuilder();
+        Span<char> buffer = stackalloc char[8];
+        int start = buffer.Length;
         int n = index + 1;
         while (n > 0)
         {
             int rem = (n - 1) % 26;
-            _ = name.Insert(0, (char)('A' + rem));
+            buffer[--start] = (char)('A' + rem);
             n = (n - 1) / 26;
         }
-        return name.ToString();
+        return new string(buffer[start..]);
+    }
+
+    /// <summary>列名缓存(各表共用:列名与表无关)。</summary>
+    private readonly List<string> _columnNames = [];
+
+    private string CachedColumnName(int index)
+    {
+        while (_columnNames.Count <= index)
+        {
+            _columnNames.Add(ColumnName(_columnNames.Count));
+        }
+        return _columnNames[index];
     }
 
     /// <summary>工作表名:去掉 <c>[]:*?/\</c>,最长 31 个字符,不能为空。</summary>

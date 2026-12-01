@@ -40,6 +40,9 @@ internal sealed partial class CollectionTabViewModel
     private DispatcherTimer? _longQueryTimer;
     private long? _opid;
     private int _countVersion;
+    private int _planVersion;
+    private CancellationTokenSource? _countCts;
+    private CancellationTokenSource? _stoppingCts;
 
     /// <summary>查找(Ctrl+Enter)。</summary>
     public AsyncCommand FindCommand { get; private set; }
@@ -86,7 +89,9 @@ internal sealed partial class CollectionTabViewModel
     [MemberNotNull(nameof(FindCommand), nameof(ResetCommand), nameof(ClearFilterCommand), nameof(ExplainCommand), nameof(ToggleFavoriteCommand), nameof(ApplyHistoryCommand), nameof(RefreshCommand), nameof(StopCommand), nameof(FirstPageCommand), nameof(PreviousPageCommand), nameof(NextPageCommand), nameof(LastPageCommand), nameof(GoToPageCommand), nameof(SortByColumnCommand))]
     private void InitializeQueryCommands()
     {
-        FindCommand = new(() => RunQueryAsync(resetPage: true));
+        // 查找 / 刷新不等查询跑完就交还命令:正在跑的那条慢查询可以被新的一次顶掉(旧的在服务器上 killOp),
+        // 而不是按钮灰着、只能先点「停止」。
+        FindCommand = new(() => Supersede(resetPage: true));
         ResetCommand = new(ResetAsync);
         ClearFilterCommand = new(() =>
         {
@@ -100,7 +105,7 @@ internal sealed partial class CollectionTabViewModel
             FilterText = item.Text;
             return RunQueryAsync(resetPage: true);
         });
-        RefreshCommand = new(() => RunQueryAsync(resetPage: false));
+        RefreshCommand = new(() => Supersede(resetPage: false));
         StopCommand = new(StopAsync, () => IsLoading);
         FirstPageCommand = new(() => GoToPageAsync(0), () => _pageIndex > 0);
         PreviousPageCommand = new(() => GoToPageAsync(_pageIndex - 1), () => _pageIndex > 0);
@@ -220,7 +225,7 @@ internal sealed partial class CollectionTabViewModel
         {
             if (SetProperty(ref _limitText, value ?? ""))
             {
-                LimitInvalid = ParseCount(_limitText, 1) is null;
+                LimitInvalid = ParseCount(_limitText, 1, MaxPageSize) is null;
             }
         }
     }
@@ -269,7 +274,7 @@ internal sealed partial class CollectionTabViewModel
     public long? TotalCount { get; private set; }
 
     /// <summary>每页行数。</summary>
-    public int PageSize => ParseCount(_limitText, 1) ?? Workspace.Connection.Settings.PageSize;
+    public int PageSize => ParseCount(_limitText, 1, MaxPageSize) ?? Math.Clamp(Workspace.Connection.Settings.PageSize, 1, MaxPageSize);
 
     /// <summary>基础跳过数。</summary>
     public int BaseSkip => ParseCount(SkipText, 0) ?? 0;
@@ -332,7 +337,13 @@ internal sealed partial class CollectionTabViewModel
         {
             SetPage(0);
         }
-        _queryCts?.Cancel();
+        if (_queryCts is { } previous)
+        {
+            // 被新查询顶掉:本地不等了,服务器上那条也停下 —— 否则旧的 COLLSCAN 照跑到 maxTimeMS。
+            previous.Cancel();
+            KillOnServer(_queryComment);
+        }
+        _countCts?.Cancel();
         var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         _queryCts = cts;
         _queryComment = request.Comment;
@@ -358,6 +369,8 @@ internal sealed partial class CollectionTabViewModel
             using IAsyncCursor<BsonDocument> cursor = await Collection.FindAsync(request.Filter, options, cts.Token).ConfigureAwait(true);
             List<BsonDocument> documents = await cursor.ToListAsync(cts.Token).ConfigureAwait(true);
             watch.Stop();
+            // 列统计(字段并集、主导类型、估宽)在线程池上算:一页上万份文档逐个过字段不压 UI 线程。
+            ColumnScan scan = await Task.Run(() => ColumnScan.Of(documents), cts.Token).ConfigureAwait(true);
             if (!ReferenceEquals(_queryCts, cts))
             {
                 return;
@@ -366,7 +379,7 @@ internal sealed partial class CollectionTabViewModel
             _loadedOnce = true;
             CurrentRequest = request;
             LastRunFilter = _filterText.Trim();
-            ApplyResults(documents, request.Skip + 1);
+            ApplyResults(documents, request.Skip + 1, scan);
             RaisePropertiesChanged(nameof(Elapsed), nameof(LastRunFilter), nameof(HasActiveFilter), nameof(CurrentRequest),
                 nameof(EchoText), nameof(RangeText), nameof(PageCountText));
             UpdateStatus();
@@ -383,6 +396,13 @@ internal sealed partial class CollectionTabViewModel
         }
         catch (Exception ex) when (ex is MongoException or TimeoutException)
         {
+            if (!ReferenceEquals(_queryCts, cts) || ReferenceEquals(_stoppingCts, cts) && IsInterrupted(ex))
+            {
+                // 被顶掉的查询、或用户点了停止之后 killOp 打断的那一条(Interrupted / MaxTimeMSExpired):
+                // 停止那条路自己报「已停止」,这里再弹一条「失败:Interrupted」只会让人以为出了错。
+                Workspace.Log.Info($"Query on {Info.Namespace} ended after stop: {ex.Message}");
+                return;
+            }
             if (ex is MongoCommandException { Code: 2 or 9 } command)
             {
                 // BadValue / FailedToParse:多半是筛选写得服务器不认($foo 之类),标到筛选框上。
@@ -398,9 +418,31 @@ internal sealed partial class CollectionTabViewModel
                 StopLongQueryTimer();
                 _queryCts = null;
             }
+            if (ReferenceEquals(_stoppingCts, cts))
+            {
+                _stoppingCts = null;
+            }
             cts.Dispose();
         }
     }
+
+    /// <summary>查找 / 刷新的命令体:发起查询就返回(查询自己处理失败),好让下一次点击能顶掉它。</summary>
+    private Task Supersede(bool resetPage)
+    {
+        _ = RunQueryAsync(resetPage).ContinueWith(
+            t => Workspace.Log.Info($"Query on {Info.Namespace} failed: {t.Exception?.GetBaseException().Message}"),
+            CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>killOp 打断的查询在客户端看到的错误:Interrupted(11601)或 MaxTimeMSExpired(50)。</summary>
+    internal static bool IsInterrupted(Exception ex) => ex switch
+    {
+        MongoCommandException command => command.Code is 11601 or 50,
+        MongoExecutionTimeoutException => true,
+        MongoServerException server when server.Message.Contains("Interrupted", StringComparison.OrdinalIgnoreCase) => true,
+        _ => false
+    };
 
     /// <summary>按查询栏拼一次查询;有语法错误就标红并返回 <see langword="false" />。</summary>
     private bool TryBuildRequest(int pageIndex, out FindRequest request)
@@ -458,9 +500,15 @@ internal sealed partial class CollectionTabViewModel
         FilterDiagnostics = diagnostics;
     }
 
-    private static int? ParseCount(string text, int min) =>
+    /// <summary>
+    /// 每页行数的上限。网格、树、JSON 卡片都按"一页"建模型;一页一百万份文档会把它们与列统计全压在 UI 线程上,
+    /// 要看更多就翻页或导出。
+    /// </summary>
+    internal const int MaxPageSize = 10_000;
+
+    private static int? ParseCount(string text, int min, int max = 1_000_000) =>
         int.TryParse(text.Trim().Replace(",", "", StringComparison.Ordinal), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value)
-        && value >= min && value <= 1_000_000
+        && value >= min && value <= max
             ? value
             : string.IsNullOrWhiteSpace(text) && min == 0 ? 0 : null;
 
@@ -508,6 +556,10 @@ internal sealed partial class CollectionTabViewModel
     private async Task CountAsync(FindRequest request)
     {
         int version = ++_countVersion;
+        // 自己的令牌:新的查询一发出就取消上一次计数(countDocuments 在大集合上要扫 5 秒),而不是等标签页关了才停。
+        _countCts?.Cancel();
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _countCts = cts;
         TotalCount = null;
         RaisePropertiesChanged(nameof(TotalCount), nameof(PageCountText), nameof(RangeText));
         try
@@ -515,10 +567,10 @@ internal sealed partial class CollectionTabViewModel
             long? count = null;
             if (request.Filter.ElementCount == 0)
             {
-                count = await Workspace.Connection.EstimatedCountAsync(Database, CollectionName, _lifetime.Token).ConfigureAwait(true);
+                count = await Workspace.Connection.EstimatedCountAsync(Database, CollectionName, cts.Token).ConfigureAwait(true);
             }
             count ??= await Collection.CountDocumentsAsync(request.Filter,
-                new CountOptions { MaxTime = TimeSpan.FromSeconds(5), Hint = request.Hint }, _lifetime.Token).ConfigureAwait(true);
+                new CountOptions { MaxTime = TimeSpan.FromSeconds(5), Hint = request.Hint }, cts.Token).ConfigureAwait(true);
             if (version != _countVersion)
             {
                 return;
@@ -528,6 +580,18 @@ internal sealed partial class CollectionTabViewModel
         catch (Exception ex) when (ex is MongoException or TimeoutException or OperationCanceledException)
         {
             Workspace.Log.Info($"Counting {Info.Namespace} failed: {ex.Message}");
+            if (version != _countVersion)
+            {
+                return;
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_countCts, cts))
+            {
+                _countCts = null;
+            }
+            cts.Dispose();
         }
         RaisePropertiesChanged(nameof(TotalCount), nameof(PageCountText), nameof(RangeText), nameof(PageCount));
         RaisePagingCanExecute();
@@ -536,6 +600,8 @@ internal sealed partial class CollectionTabViewModel
     /// <summary>取一次 <c>explain("queryPlanner")</c> 的获胜阶段给状态栏(不跑查询本身,开销很小)。</summary>
     private async Task ExplainPlanAsync(FindRequest request)
     {
+        // 连着翻几页时几次 explain 先后回来:只认最后一次,否则状态栏上是上一次筛选的计划。
+        int version = ++_planVersion;
         try
         {
             var find = new BsonDocument { { "find", CollectionName }, { "filter", request.Filter } };
@@ -555,11 +621,17 @@ internal sealed partial class CollectionTabViewModel
             find["limit"] = request.Limit;
             BsonDocument reply = await Workspace.Connection.RunCommandAsync(Database,
                 new BsonDocument { { "explain", find }, { "verbosity", "queryPlanner" } }, _lifetime.Token).ConfigureAwait(true);
-            PlanSummary = SummarizePlan(reply);
+            if (version == _planVersion)
+            {
+                PlanSummary = SummarizePlan(reply);
+            }
         }
         catch (Exception ex) when (ex is MongoException or TimeoutException or OperationCanceledException)
         {
-            PlanSummary = "";
+            if (version == _planVersion && !_disposed)
+            {
+                PlanSummary = "";
+            }
         }
     }
 
@@ -615,7 +687,9 @@ internal sealed partial class CollectionTabViewModel
                 { "currentOp", true },
                 { "command.comment", comment }
             }).ConfigureAwait(true);
-            if (reply.GetValue("inprog", new BsonArray()).AsBsonArray.FirstOrDefault() is BsonDocument op
+            // 回来时已经换了一次查询:那是上一条的 opid,不能挂到这一条的卡片上。
+            if (comment == _queryComment && _queryCts is not null
+                && reply.GetValue("inprog", new BsonArray()).AsBsonArray.FirstOrDefault() is BsonDocument op
                 && op.TryGetValue("opid", out BsonValue opid) && opid.IsNumeric)
             {
                 _opid = opid.ToInt64();
@@ -635,6 +709,8 @@ internal sealed partial class CollectionTabViewModel
     {
         string? comment = _queryComment;
         CancellationTokenSource? cts = _queryCts;
+        // killOp 先于本地取消:查询那边会先收到 Interrupted,认出这是"停止"而不是失败。
+        _stoppingCts = cts;
         try
         {
             if (comment is not null)
@@ -653,7 +729,11 @@ internal sealed partial class CollectionTabViewModel
         }
         finally
         {
-            cts?.Cancel();
+            // killOp 打断之后查询多半已经收尾、令牌也释放了:只取消还在跑的那一条。
+            if (cts is not null && ReferenceEquals(_queryCts, cts))
+            {
+                cts.Cancel();
+            }
         }
     }
 

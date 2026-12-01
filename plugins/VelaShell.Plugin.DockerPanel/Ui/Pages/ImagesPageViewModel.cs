@@ -444,6 +444,15 @@ public sealed class ImagesPageViewModel : PageViewModel
         string reference = $"{row.Repository}:{row.Tag}";
         PanelTask task = Shell.Tasks.Start("Icon.upload", $"推送 {reference}", indeterminate: false);
         var aggregator = new PullAggregator();
+        // 帧在读流的线程上进聚合器(它自己带锁),界面每 100ms 最多读一次 —— 见 UiThrottle。
+        var progress = new UiThrottle(() =>
+        {
+            if (task.IsRunning)
+            {
+                task.Progress = aggregator.Progress;
+                task.Detail = aggregator.Summary;
+            }
+        });
         try
         {
             string? header = await auth.GetAuthHeaderAsync(row.Repository, task.Token).ConfigureAwait(true);
@@ -451,16 +460,16 @@ public sealed class ImagesPageViewModel : PageViewModel
                 new DirectProgress<PullProgressFrame>(frame =>
                 {
                     aggregator.Accept(frame);
-                    Ui.Post(() =>
-                    {
-                        task.Progress = aggregator.Progress;
-                        task.Detail = aggregator.Summary;
-                    });
+                    progress.Request();
                 }), task.Token).ConfigureAwait(true);
             task.Finish(PanelTaskState.Succeeded, "完成");
             _ = Shell.Feedback.Notify(FeedbackKind.Success, "推送完成", reference);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
+        {
+            task.Finish(PanelTaskState.Cancelled, "已取消");
+        }
+        catch (Exception ex)
         {
             task.Finish(PanelTaskState.Failed, "失败", ex.Message);
             // 401/403 的出路只有一条:去登录。面板不代劳(那要一个它不该拿的口令),
@@ -506,12 +515,19 @@ public sealed class ImagesPageViewModel : PageViewModel
             byte[] buffer = new byte[128 * 1024];
             long total = 0;
             int read;
+            // 每 128 KB 一次的更新压到每 100ms 一次:一个 1 GB 的镜像是八千次调度。
+            var progress = new UiThrottle(() =>
+            {
+                if (task.IsRunning)
+                {
+                    task.Detail = $"已写出 {Humanize.Bytes(Interlocked.Read(ref total))}";
+                }
+            });
             while ((read = await archive.ReadAsync(buffer, task.Token).ConfigureAwait(true)) > 0)
             {
                 await output.WriteAsync(buffer.AsMemory(0, read), task.Token).ConfigureAwait(true);
-                total += read;
-                long written = total;
-                Ui.Post(() => task.Detail = $"已写出 {Humanize.Bytes(written)}");
+                _ = Interlocked.Add(ref total, read);
+                progress.Request();
             }
             task.Finish(PanelTaskState.Succeeded, "完成", Humanize.Bytes(total));
             _ = Shell.Feedback.Notify(FeedbackKind.Success, "镜像已导出", $"{target.Name} · {Humanize.Bytes(total)}");
@@ -541,6 +557,14 @@ public sealed class ImagesPageViewModel : PageViewModel
         }
         PanelTask task = Shell.Tasks.Start("Docker.arrow-down-to-line", $"导入 {source.Name}", indeterminate: false);
         var aggregator = new PullAggregator();
+        var progress = new UiThrottle(() =>
+        {
+            if (task.IsRunning)
+            {
+                task.Progress = aggregator.Progress;
+                task.Detail = aggregator.Summary;
+            }
+        });
         try
         {
             // 请求体直接挂在文件流上,不缓冲。
@@ -548,11 +572,7 @@ public sealed class ImagesPageViewModel : PageViewModel
             await client.LoadImagesAsync(input, new DirectProgress<PullProgressFrame>(frame =>
             {
                 aggregator.Accept(frame);
-                Ui.Post(() =>
-                {
-                    task.Progress = aggregator.Progress;
-                    task.Detail = aggregator.Summary;
-                });
+                progress.Request();
             }), task.Token).ConfigureAwait(true);
             task.Finish(PanelTaskState.Succeeded, "完成");
             _ = Shell.Feedback.Notify(FeedbackKind.Success, "镜像已导入", source.Name);

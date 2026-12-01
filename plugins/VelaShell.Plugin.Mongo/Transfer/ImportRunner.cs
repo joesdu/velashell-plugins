@@ -52,7 +52,10 @@ internal sealed record ImportJob
 /// <summary>导入进度。</summary>
 internal sealed record ImportProgress(long Rows, long Total, long Inserted, long Updated, long Skipped, TimeSpan Elapsed);
 
-/// <summary>导入结果。</summary>
+/// <summary>
+/// 导入结果。取消(<see cref="Cancelled" />)与中途的致命失败(<see cref="Failure" />)也返回一份部分结果,
+/// 而不是抛出 —— 错误报告与备份文件已经写了一部分,它们的路径与已确认写入的条数都要交给界面。
+/// </summary>
 internal sealed record ImportResult(
     long Rows,
     long Inserted,
@@ -61,7 +64,9 @@ internal sealed record ImportResult(
     TimeSpan Elapsed,
     string? ErrorReport,
     string? BackupFile,
-    bool Stopped);
+    bool Stopped,
+    bool Cancelled = false,
+    Exception? Failure = null);
 
 /// <summary>
 /// 执行导入:读一条换算一条,攒满一批 <c>bulkWrite</c> 一次(默认 <c>ordered: false</c> ——
@@ -87,13 +92,15 @@ internal static class ImportRunner
         var report = new ReportFiles(job);
         var batch = new List<(ConvertedRow Row, ImportRecord Record, WriteModel<BsonDocument> Model)>(job.BatchSize);
         long rows = 0, inserted = 0, updated = 0, skipped = 0;
-        bool stopped = false;
+        bool stopped = false, cancelled = false;
+        Exception? failure = null;
         TimeSpan lastReport = TimeSpan.Zero;
-        using IImportReader reader = job.Source.Open();
         try
         {
+            using IImportReader reader = job.Source.Open();
             while (!stopped && reader.TryRead(out ImportRecord record))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 rows++;
                 ConvertedRow row = converter.Convert(record);
                 if (row.Status == ImportRowStatus.Error)
@@ -102,6 +109,7 @@ internal static class ImportRunner
                     report.Error(row.Line, [.. row.Issues.Where(static i => i.IsError).Select(i => ImportIssueText.Describe(i, loc))], record, reader.Header);
                     if (job.StopOnError)
                     {
+                        // 出错行之前已经攒在批里的那些行是好的 —— 下面照常落盘,只是不再往后读。
                         stopped = true;
                         break;
                     }
@@ -120,24 +128,33 @@ internal static class ImportRunner
                 {
                     lastReport = watch.Elapsed;
                     progress?.Report(new(rows, job.EstimatedTotal, inserted, updated, skipped, watch.Elapsed));
-                    cancellationToken.ThrowIfCancellationRequested();
                 }
             }
-            if (!stopped && batch.Count > 0)
+            // FlushAsync 叫停时批已清空;换算出错叫停时批里是出错行之前的好行,要写进去。
+            if (batch.Count > 0)
             {
                 (long i, long u, long s, bool stop) = await FlushAsync(collection, job, batch, report, reader.Header, loc, cancellationToken).ConfigureAwait(false);
                 inserted += i;
                 updated += u;
                 skipped += s;
-                stopped = stop;
+                stopped |= stop;
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // 正在写的那一批写没写进去不得而知:计数只算服务器已确认的批次。
+            cancelled = true;
+        }
+        catch (Exception ex)
+        {
+            failure = ex;
         }
         finally
         {
             report.Dispose();
         }
         progress?.Report(new(rows, job.EstimatedTotal, inserted, updated, skipped, watch.Elapsed));
-        return new(rows, inserted, updated, skipped, watch.Elapsed, report.ErrorPath, report.BackupPath, stopped);
+        return new(rows, inserted, updated, skipped, watch.Elapsed, report.ErrorPath, report.BackupPath, stopped, cancelled, failure);
     }
 
     /// <summary>一份文档 → 写模型。</summary>
@@ -240,9 +257,10 @@ internal static class ImportRunner
             {
                 // ordered 批次在第一个错误处停下:它之后的那些也没写进去 —— 同样记进错误报告,修好了能补导。
                 int firstError = ex.WriteErrors.Count > 0 ? ex.WriteErrors.Min(static e => e.Index) : batch.Count;
+                HashSet<int> failed = [.. ex.WriteErrors.Select(static e => e.Index)];
                 for (int i = firstError + 1; i < batch.Count; i++)
                 {
-                    if (ex.WriteErrors.Any(e => e.Index == i))
+                    if (failed.Contains(i))
                     {
                         continue;
                     }
@@ -310,7 +328,8 @@ internal static class ImportRunner
         {
             if (_backup is null)
             {
-                BackupPath = Path.Combine(job.ReportDirectory, $"{job.Database}.{job.Collection}.backup-{_stamp}.jsonl");
+                // 集合名可以带 ':' '/'(Windows 上 ':' 会落成 NTFS 备用数据流,'/' 是一级不存在的目录):与导出同一个清洗。
+                BackupPath = Path.Combine(job.ReportDirectory, TransferText.SafeFileName($"{job.Database}.{job.Collection}") + $".backup-{_stamp}.jsonl");
                 _ = Directory.CreateDirectory(job.ReportDirectory);
                 _backup = new StreamWriter(BackupPath, append: false, new UTF8Encoding(false));
             }

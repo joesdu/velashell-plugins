@@ -514,7 +514,7 @@ public sealed class CollectionTests
     });
 
     [TestMethod]
-    public void Fifty_thousand_rows_stay_responsive() => Screens.OnUi(static async () =>
+    public void A_full_page_of_ten_thousand_rows_stays_responsive() => Screens.OnUi(static async () =>
     {
         await TestServer.RequireAsync();
         var client = new MongoClient(TestServer.Uri);
@@ -532,18 +532,21 @@ public sealed class CollectionTests
             await using Workbench bench = await Screens.OpenWorkbenchAsync(database);
             CollectionTabViewModel tab = await OpenTabAsync(bench, database, "big");
             tab.LimitText = "50000";
+            Assert.IsTrue(tab.LimitInvalid, "a page is capped at 10,000 documents — more means paging or exporting");
+            tab.LimitText = CollectionTabViewModel.MaxPageSize.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Assert.IsFalse(tab.LimitInvalid);
             var watch = System.Diagnostics.Stopwatch.StartNew();
             await tab.RunQueryAsync(resetPage: true);
             await Screens.PumpAsync(10);
             watch.Stop();
-            Assert.HasCount(50_000, tab.Rows);
-            Assert.IsLessThan(TimeSpan.FromSeconds(8), watch.Elapsed, $"50k rows took {watch.Elapsed}");
+            Assert.HasCount(CollectionTabViewModel.MaxPageSize, tab.Rows);
+            Assert.IsLessThan(TimeSpan.FromSeconds(8), watch.Elapsed, $"10k rows took {watch.Elapsed}");
 
             var stage = System.Diagnostics.Stopwatch.StartNew();
             _ = tab.Stage(tab.Rows[10], "name", "changed");
             stage.Stop();
-            Assert.IsLessThan(TimeSpan.FromMilliseconds(500), stage.Elapsed, $"staging one cell in a 50k page took {stage.Elapsed}");
-            ViewOf(bench).Grid.List.ScrollIntoView(tab.Rows[40_000]);
+            Assert.IsLessThan(TimeSpan.FromMilliseconds(500), stage.Elapsed, $"staging one cell in a 10k page took {stage.Elapsed}");
+            ViewOf(bench).Grid.List.ScrollIntoView(tab.Rows[8_000]);
             await Screens.PumpAsync(10);
             tab.Staging.Clear();
         }

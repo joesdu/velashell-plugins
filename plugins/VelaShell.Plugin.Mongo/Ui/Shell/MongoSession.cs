@@ -34,6 +34,7 @@ internal sealed class MongoSession : IMongoWorkspace, IDisposable
         Link = link;
         Guard = new(Connection.Settings, Connection.Privileges);
         Guard.Changed += OnGuardChanged;
+        Guard.Relocked += OnGuardRelocked;
         LatencyMs = Connection.LatencyMs;
         _showSystemDatabases = Connection.Settings.ShowSystemDatabases;
         Connection.Availability += OnAvailability;
@@ -490,6 +491,9 @@ internal sealed class MongoSession : IMongoWorkspace, IDisposable
 
     private void OnGuardChanged() => Shell.OnSessionChanged(this);
 
+    /// <summary>限时解锁到期(计时在护栏上,与哪个标签页开着无关)。</summary>
+    private void OnGuardRelocked() => Toast(new() { Title = Loc["State_Relocked"], Kind = ToastKind.Info });
+
     private void OnAvailability(bool available) => Dispatcher.UIThread.Post(() =>
     {
         IsAvailable = available;
@@ -624,6 +628,8 @@ internal sealed class MongoSession : IMongoWorkspace, IDisposable
     public void Dispose()
     {
         Guard.Changed -= OnGuardChanged;
+        Guard.Relocked -= OnGuardRelocked;
+        Guard.Dispose();
         Connection.Availability -= OnAvailability;
         Connection.LatencyChanged -= OnLatency;
         _registration.Dispose();

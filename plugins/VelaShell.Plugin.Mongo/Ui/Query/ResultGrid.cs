@@ -44,11 +44,37 @@ public sealed class ResultGrid : Control
     private double _resizeStartX;
     private double _resizeStartWidth;
 
+    // 排版缓存:滚动、悬停每一帧都重画视口里的几百格,每格新建一个 FormattedText(还要逐格查一次字号资源)
+    // 是纯浪费 —— 内容不变时复用。键里带列宽(截断省略号随宽度变);数据、层、列宽、主题一变就整个清掉。
+    private const int CellCacheLimit = 6000;
+    private readonly Dictionary<(int Index, int Column, double Width), (FormattedText Text, bool Numeric)> _cellCache = [];
+    private readonly Dictionary<string, FormattedText> _numberCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<double, double> _fontSizes = [];
+    private Typeface? _mono;
+    private Typeface? _ui;
+
     static ResultGrid()
     {
         AffectsMeasure<ResultGrid>(SourceProperty);
         AffectsRender<ResultGrid>(SourceProperty);
         FocusableProperty.OverrideDefaultValue<ResultGrid>(true);
+    }
+
+    /// <summary>构造:换主题 / 换字号资源时丢掉排版缓存(画刷与字号都烤在 FormattedText 里)。</summary>
+    public ResultGrid()
+    {
+        ActualThemeVariantChanged += (_, _) => ResetCaches();
+        ResourcesChanged += (_, _) => ResetCaches();
+    }
+
+    private void ResetCaches()
+    {
+        _mono = null;
+        _ui = null;
+        _fontSizes.Clear();
+        _numberCache.Clear();
+        _cellCache.Clear();
+        InvalidateVisual();
     }
 
     /// <summary>数据源。</summary>
@@ -105,6 +131,7 @@ public sealed class ResultGrid : Control
         if (change.Property == SourceProperty)
         {
             _hover = -1;
+            _cellCache.Clear();
             _levels.Clear();
             if (Set is { } set)
             {
@@ -118,6 +145,8 @@ public sealed class ResultGrid : Control
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
+        // 挂上树之前查不到宿主的字体资源;换了位置资源也可能不同。
+        ResetCaches();
         _scroller = this.FindAncestorOfType<ScrollViewer>();
         _scroller?.ScrollChanged += OnScrollChanged;
     }
@@ -159,6 +188,7 @@ public sealed class ResultGrid : Control
         level.ScrollOffset = _scroller?.Offset ?? default;
         _levels.Add(Level.Of(set.Loc, label, path, rootIndex, value));
         _hover = -1;
+        _cellCache.Clear();
         InvalidateMeasure();
         InvalidateVisual();
         _scroller?.Offset = default;
@@ -177,6 +207,7 @@ public sealed class ResultGrid : Control
         }
         _levels.RemoveRange(level + 1, _levels.Count - level - 1);
         _hover = -1;
+        _cellCache.Clear();
         InvalidateMeasure();
         InvalidateVisual();
         Vector restore = _levels[^1].ScrollOffset;
@@ -243,6 +274,7 @@ public sealed class ResultGrid : Control
         }
         EnsureWidths(level);
         level.Widths[column] = Math.Clamp(Math.Ceiling(ContentWidth(level, column, sample: 5000, maxChars: 200)), 40, 1200);
+        _cellCache.Clear();
         InvalidateMeasure();
         InvalidateVisual();
     }
@@ -287,7 +319,15 @@ public sealed class ResultGrid : Control
             // 行号列:顶层是 1 起的行号;子表里是数组下标(与路径 items.2 同一个数)。
             string numberText = level.IsArray ? index.ToString(CultureInfo.InvariantCulture)
                 : level.Path.Length > 0 ? "" : (r + 1).ToString(CultureInfo.InvariantCulture);
-            FormattedText number = Text(numberText, mono, 10, Brush("VelaTextMuted"));
+            if (!_numberCache.TryGetValue(numberText, out FormattedText? number))
+            {
+                number = Text(numberText, mono, 10, Brush("VelaTextMuted"));
+                if (_numberCache.Count >= CellCacheLimit)
+                {
+                    _numberCache.Clear();
+                }
+                _numberCache[numberText] = number;
+            }
             context.DrawText(number, new Point(NumberWidth - CellPadding - number.Width, y + (RowHeight - number.Height) / 2));
             double x = NumberWidth;
             for (int c = 0; c < level.Columns.Count; c++)
@@ -299,18 +339,27 @@ public sealed class ResultGrid : Control
                 }
                 if (x + w >= offset.X)
                 {
-                    BsonValue? value = level.ValueAt(index, level.Columns[c]);
-                    BsonKind kind = BsonKinds.Of(value);
-                    string text = BsonText.Cell(value);
-                    (Typeface face, IBrush brush) = kind switch
+                    if (!_cellCache.TryGetValue((index, c, w), out (FormattedText Text, bool Numeric) entry))
                     {
-                        BsonKind.String => (ui, Brush("VelaTextPrimary")),
-                        BsonKind.Null => (italic, Brush("VelaTextTertiary")),
-                        BsonKind.Missing => (mono, Brush("VelaTextMuted")),
-                        _ => (mono, Brush(BsonKinds.ColorToken(kind)))
-                    };
-                    FormattedText cell = Text(text, face, 11, brush, maxWidth: w - CellPadding * 2);
-                    double tx = BsonKinds.IsNumeric(kind) ? x + w - CellPadding - cell.Width : x + CellPadding;
+                        BsonValue? value = level.ValueAt(index, level.Columns[c]);
+                        BsonKind kind = BsonKinds.Of(value);
+                        string text = BsonText.Cell(value);
+                        (Typeface face, IBrush brush) = kind switch
+                        {
+                            BsonKind.String => (ui, Brush("VelaTextPrimary")),
+                            BsonKind.Null => (italic, Brush("VelaTextTertiary")),
+                            BsonKind.Missing => (mono, Brush("VelaTextMuted")),
+                            _ => (mono, Brush(BsonKinds.ColorToken(kind)))
+                        };
+                        entry = (Text(text, face, 11, brush, maxWidth: w - CellPadding * 2), BsonKinds.IsNumeric(kind));
+                        if (_cellCache.Count >= CellCacheLimit)
+                        {
+                            _cellCache.Clear();
+                        }
+                        _cellCache[(index, c, w)] = entry;
+                    }
+                    FormattedText cell = entry.Text;
+                    double tx = entry.Numeric ? x + w - CellPadding - cell.Width : x + CellPadding;
                     context.DrawText(cell, new Point(tx, y + (RowHeight - cell.Height) / 2));
                 }
                 x += w;
@@ -412,6 +461,8 @@ public sealed class ResultGrid : Control
         if (_resizing >= 0 && Current is { } level)
         {
             level.Widths[_resizing] = Math.Clamp(_resizeStartWidth + point.X - _resizeStartX, 40, 2000);
+            // 拖宽时每一帧的宽度都不一样:旧宽度的排版留着只会越攒越多。
+            _cellCache.Clear();
             InvalidateMeasure();
             InvalidateVisual();
             return;
@@ -702,12 +753,20 @@ public sealed class ResultGrid : Control
 
     private static IBrush Brush(string token) => ThemeBrushes.Get(token, Brushes.Gray);
 
-    private Typeface Mono() => new(this.TryFindResource("VelaUiMonoFont", out object? f) && f is FontFamily family ? family : FontFamily.Default);
+    // 字体与字号只解析一次(换主题 / 资源变了由 ResetCaches 清掉):原先每格每帧都拼一次键、查一次资源树。
+    private Typeface Mono() => _mono ??= new(this.TryFindResource("VelaUiMonoFont", out object? f) && f is FontFamily family ? family : FontFamily.Default);
 
-    private Typeface Ui() => new(this.TryFindResource("VelaUiFont", out object? f) && f is FontFamily family ? family : FontFamily.Default);
+    private Typeface Ui() => _ui ??= new(this.TryFindResource("VelaUiFont", out object? f) && f is FontFamily family ? family : FontFamily.Default);
 
-    private double FontSizeOf(double design) =>
-        this.TryFindResource($"VelaFontSize{design.ToString(CultureInfo.InvariantCulture)}", out object? size) && size is double d ? d : design;
+    private double FontSizeOf(double design)
+    {
+        if (!_fontSizes.TryGetValue(design, out double size))
+        {
+            size = this.TryFindResource($"VelaFontSize{design.ToString(CultureInfo.InvariantCulture)}", out object? found) && found is double d ? d : design;
+            _fontSizes[design] = size;
+        }
+        return size;
+    }
 
     private FormattedText Text(string text, Typeface face, double size, IBrush? brush, FontWeight weight = FontWeight.Normal, double maxWidth = double.NaN)
     {
