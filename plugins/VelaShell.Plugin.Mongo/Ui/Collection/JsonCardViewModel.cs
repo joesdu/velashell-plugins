@@ -133,15 +133,33 @@ internal sealed class JsonCardViewModel : ObservableObject
     /// <summary>编辑中。</summary>
     public bool IsEditing
     {
-        get;
+        get => _isEditing;
         private set
         {
-            if (SetProperty(ref field, value))
+            if (SetProperty(ref _isEditing, value))
             {
-                RaisePropertiesChanged(nameof(IsReadOnlyView), nameof(EditBadge));
+                RaisePropertiesChanged(nameof(IsReadOnlyView), nameof(EditBadge), nameof(EditSurface));
                 _owner.OnCardEditingChanged(this);
             }
         }
+    }
+
+    private bool _isEditing;
+
+    /// <summary>编辑器的内容(视图里的编辑器按它按需生成):编辑中是这张卡片自己,否则为 <see langword="null" />。</summary>
+    public JsonCardViewModel? EditSurface => _isEditing ? this : null;
+
+    /// <summary>
+    /// 重查之后接过旧卡片的编辑状态(同一份文档,行对象是新的):敲了一半的文本、「还原」的基线照旧,
+    /// 差异按新读到的原像重算。卡片此刻还没挂到界面上,不发编辑状态变化的通知(不去取消别的卡片)。
+    /// </summary>
+    /// <param name="previous">重查前正在编辑的那张卡片。</param>
+    internal void AdoptEditFrom(JsonCardViewModel previous)
+    {
+        _editStart = previous._editStart;
+        _editText = previous._editText;
+        _isEditing = true;
+        Analyze();
     }
 
     /// <summary>只读显示中。</summary>

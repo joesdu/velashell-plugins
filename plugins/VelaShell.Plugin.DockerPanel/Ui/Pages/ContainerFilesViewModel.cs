@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Text;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 using VelaShell.Plugin.DockerPanel.Docker;
 
 namespace VelaShell.Plugin.DockerPanel.Ui.Pages;
@@ -142,11 +143,25 @@ public sealed class FileEntryItem(ContainerFileEntry entry, string changeMarker)
 public sealed class ContainerFilesViewModel(DockerPanelViewModel shell, string containerId, string containerName)
     : ObservableObject
 {
+    /// <summary>严格的 UTF-8:遇到非法字节抛异常,而不是悄悄换成 U+FFFD。</summary>
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     private readonly Dictionary<string, string> _changes = [];
     private readonly List<FileWriteRecord> _history = [];
     private bool _loaded;
     private string _originalText = "";
     private ContainerFileEntry? _openEntry;
+    // 原文件以 UTF-8 BOM 开头。编辑器里不显示它(否则第一行开头多一个看不见的字符),写回时补上。
+    private bool _hasBom;
+    // "打开文件"领号:慢的那次读取晚回来时,不能把用户后点开的那个文件盖掉。
+    private int _openTicket;
+    // 差异只算一次、多处共用:状态条的"已修改 N 行"与差异视图都从这里取。
+    // 每敲一个字重算一遍 LCS 在几千行的配置文件上是看得见的卡顿,所以停手 250ms 之后才算。
+    private IReadOnlyList<DiffLine>? _diff;
+    private string? _diffOriginal;
+    private string? _diffEdited;
+    private DispatcherTimer? _diffTimer;
+    private string _modifiedLinesText = "未修改";
 
     /// <summary>只看相对镜像有变更的那些条目。</summary>
     public bool ChangedOnly
@@ -176,7 +191,8 @@ public sealed class ContainerFilesViewModel(DockerPanelViewModel shell, string c
             if (SetField(ref field, value))
             {
                 OnPropertiesChanged(nameof(EditMode));
-                RebuildEditorLines();
+                // 切到差异态要立刻有结果,不等防抖。
+                RefreshDiff();
             }
         }
     }
@@ -210,18 +226,82 @@ public sealed class ContainerFilesViewModel(DockerPanelViewModel shell, string c
         private set => SetField(ref field, value);
     } = "行 1, 列 1";
 
-    /// <summary>已改了几行。</summary>
-    public string ModifiedLinesText
+    /// <summary>已改了几行(停止输入 250ms 之后更新)。</summary>
+    public string ModifiedLinesText => IsModified ? _modifiedLinesText : "未修改";
+
+    /// <summary>
+    /// 这个文件以只读方式打开(不是合法的 UTF-8)。
+    /// <para>
+    /// 按 UTF-8 宽松解码再写回,会把每个解不开的字节换成 <c>EF BF BD</c> —— 一个 GBK 编码的配置文件,
+    /// 点一次保存就整个毁了,而且看上去只是"几个字显示成了问号"。所以干脆不让改。
+    /// </para>
+    /// </summary>
+    public bool IsReadOnly
     {
-        get
+        get;
+        private set
         {
-            if (!IsModified)
+            if (SetField(ref field, value))
             {
-                return "未修改";
+                OnPropertyChanged(nameof(CanEdit));
             }
-            int changed = LineDiff.CountChanged(LineDiff.Compute(_originalText, EditorText));
-            return $"已修改 {changed} 行";
         }
+    }
+
+    /// <summary>编辑器可写(与 <see cref="IsReadOnly" /> 相反,给绑定用)。</summary>
+    public bool CanEdit => !IsReadOnly;
+
+    /// <summary>当前文本相对原文的差异;两边都没变就复用上一次的结果。</summary>
+    private IReadOnlyList<DiffLine> CurrentDiff()
+    {
+        string original = _originalText;
+        string edited = EditorText;
+        if (_diff is null || !ReferenceEquals(_diffOriginal, original) || !ReferenceEquals(_diffEdited, edited))
+        {
+            _diff = LineDiff.Compute(original, edited);
+            _diffOriginal = original;
+            _diffEdited = edited;
+        }
+        return _diff;
+    }
+
+    /// <summary>编辑停下来之后算一次差异,喂给状态条与差异视图。</summary>
+    private void ScheduleDiff()
+    {
+        if (!IsModified)
+        {
+            _diffTimer?.Stop();
+            _modifiedLinesText = "未修改";
+            OnPropertyChanged(nameof(ModifiedLinesText));
+            RebuildEditorLines();
+            return;
+        }
+        if (_modifiedLinesText == "未修改")
+        {
+            // 第一次改动:行数还没算出来,先别继续说"未修改"。
+            _modifiedLinesText = "已修改";
+            OnPropertyChanged(nameof(ModifiedLinesText));
+        }
+        if (_diffTimer is null)
+        {
+            _diffTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+            _diffTimer.Tick += (_, _) =>
+            {
+                _diffTimer.Stop();
+                RefreshDiff();
+            };
+        }
+        _diffTimer.Stop();
+        _diffTimer.Start();
+    }
+
+    /// <summary>立刻算差异并更新状态条与差异视图。</summary>
+    private void RefreshDiff()
+    {
+        _diffTimer?.Stop();
+        _modifiedLinesText = IsModified ? $"已修改 {LineDiff.CountChanged(CurrentDiff())} 行" : "未修改";
+        OnPropertyChanged(nameof(ModifiedLinesText));
+        RebuildEditorLines();
     }
 
     /// <summary>换行符(照原文件的,保存时不改它)。</summary>
@@ -345,7 +425,7 @@ public sealed class ContainerFilesViewModel(DockerPanelViewModel shell, string c
             if (SetField(ref field, value))
             {
                 OnPropertiesChanged(nameof(IsModified), nameof(ModifiedText), nameof(ModifiedLinesText));
-                RebuildEditorLines();
+                ScheduleDiff();
             }
         }
     } = "";
@@ -375,20 +455,69 @@ public sealed class ContainerFilesViewModel(DockerPanelViewModel shell, string c
     }
 
     /// <summary>打开一个目录或文件。</summary>
-    public RelayCommand OpenCommand => field ??= new(p => p is FileEntryItem item
-        ? item.IsDirectory ? ToggleAsync(item) : OpenFileAsync(item.FullPath)
-        : Task.CompletedTask);
+    public RelayCommand OpenCommand => field ??= new(p =>
+    {
+        if (p is not FileEntryItem item)
+        {
+            return Task.CompletedTask;
+        }
+        if (item.IsDirectory)
+        {
+            return ToggleAsync(item);
+        }
+        // 打开文件不占着命令:上一个文件还在读的时候点了另一个,要的是后点的那个
+        // (OpenFileAsync 自己按"最后一次点击"取舍),而不是这一下被静默吞掉。
+        _ = OpenFileAsync(item.FullPath);
+        return Task.CompletedTask;
+    });
 
     /// <summary>重新列一次(整棵树丢掉重建,并重新取一次相对镜像的变更)。</summary>
     public RelayCommand RefreshCommand => field ??= new(_ => ReloadTreeAsync());
 
-    /// <summary>关掉编辑器。</summary>
-    public RelayCommand CloseFileCommand => field ??= new(_ =>
+    /// <summary>关掉编辑器(有未保存的修改时先问一句)。</summary>
+    public RelayCommand CloseFileCommand => field ??= new(async _ =>
     {
+        if (!await ConfirmDiscardAsync("关掉编辑器").ConfigureAwait(true))
+        {
+            return;
+        }
         OpenFilePath = null;
-        EditorText = "";
         _originalText = "";
+        _hasBom = false;
+        IsReadOnly = false;
+        EditorText = "";
     });
+
+    /// <summary>
+    /// 有未保存的修改时,问一句要不要扔掉。
+    /// <para>
+    /// 早先点开另一个文件就直接把改了一半的内容换掉了,连一句提示都没有 ——
+    /// 而这一页的用法恰恰是在几个相邻文件之间来回跳。
+    /// </para>
+    /// </summary>
+    private async Task<bool> ConfirmDiscardAsync(string action)
+    {
+        if (!IsModified || OpenFilePath is null)
+        {
+            return true;
+        }
+        return await shell.Confirm.AskAsync(shell.BuildConfirm(new()
+        {
+            Title = $"放弃对 {OpenFileName} 的修改?",
+            Icon = "Docker.undo-2",
+            Tier = ConfirmTier.Destructive,
+            ConfirmLabel = $"放弃修改并{action}",
+            ConfirmIcon = "Docker.undo-2",
+            HostName = "",
+            Commands = [$"(本地)丢弃编辑器里 {OpenFilePath} 的未保存内容"],
+            CommandNote = "容器里的文件不受影响 —— 改动还没写回去。",
+            Consequences =
+            [
+                new(2, $"编辑器里对 {OpenFileName} 的改动({ModifiedText})会丢失,无法撤销。"),
+                new(0, "想留着的话先取消,按「保存…」写回容器。")
+            ]
+        })).ConfigureAwait(true);
+    }
 
     /// <summary>撤销未保存的修改。</summary>
     public RelayCommand RevertCommand => field ??= new(_ => EditorText = _originalText);
@@ -487,7 +616,7 @@ public sealed class ContainerFilesViewModel(DockerPanelViewModel shell, string c
         {
             return;
         }
-        foreach (DiffLine line in LineDiff.Compute(_originalText, EditorText))
+        foreach (DiffLine line in CurrentDiff())
         {
             (string? marker, RowTone tone) = line.Marker switch
             {
@@ -543,7 +672,7 @@ public sealed class ContainerFilesViewModel(DockerPanelViewModel shell, string c
     /// <summary>这次改动的摘要,进写入历史(<c>+2 −1</c> 这种)。</summary>
     private string DescribeEdit()
     {
-        IReadOnlyList<DiffLine> diff = LineDiff.Compute(_originalText, EditorText);
+        IReadOnlyList<DiffLine> diff = CurrentDiff();
         int added = diff.Count(static l => l.Marker is DiffMarker.Added or DiffMarker.Changed);
         int removed = diff.Count(static l => l.Marker is DiffMarker.Removed or DiffMarker.Changed);
         return _originalText.Length == 0 ? "新建"
@@ -896,7 +1025,12 @@ public sealed class ContainerFilesViewModel(DockerPanelViewModel shell, string c
 
     private async Task OpenFileAsync(string path)
     {
-        if (shell.Client is not { } client)
+        if (shell.Client is not { } client || path == OpenFilePath)
+        {
+            return;
+        }
+        int ticket = ++_openTicket;
+        if (!await ConfirmDiscardAsync("打开另一个文件").ConfigureAwait(true) || ticket != _openTicket)
         {
             return;
         }
@@ -906,14 +1040,27 @@ public sealed class ContainerFilesViewModel(DockerPanelViewModel shell, string c
         {
             byte[] bytes = await client.ReadFileAsync(containerId, path, DockerClient.MaxEditableFileBytes, shell.Lifetime)
                                        .ConfigureAwait(true);
+            // 读的这段时间里用户又点了别的文件:这一份已经没人要了,别把后点开的那个盖掉。
+            if (ticket != _openTicket)
+            {
+                return;
+            }
             if (LooksBinary(bytes))
             {
                 Error = $"{path} 看起来是二进制文件 —— 面板只在线编辑文本。";
                 return;
             }
-            _originalText = Encoding.UTF8.GetString(bytes);
+            (string text, bool bom, bool valid) = DecodeText(bytes);
+            _hasBom = bom;
+            IsReadOnly = !valid;
+            _originalText = text;
             EditorText = _originalText;
             OpenFilePath = path;
+            if (!valid)
+            {
+                Error = $"{path} 不是合法的 UTF-8(可能是 GBK / Latin-1 之类的编码)—— 以只读方式打开。" +
+                        "按 UTF-8 写回会把解不开的字节换成 U+FFFD,文件就毁了;要改请用终端里的编辑器。";
+            }
             // 从树里取元数据,而不是从"当前目录的列表"里 ——
             // 树上点开的文件所在目录,未必是 Path 指着的那一个。
             _openEntry = FindNode(path)?.Entry;
@@ -923,17 +1070,65 @@ public sealed class ContainerFilesViewModel(DockerPanelViewModel shell, string c
             }
             DiffMode = false;
             BuildFileProperties();
-            OnPropertiesChanged(nameof(ModifiedLinesText), nameof(LineEnding), nameof(Language),
+            RefreshDiff();
+            OnPropertiesChanged(nameof(LineEnding), nameof(Language),
                 nameof(ReloadCommand), nameof(HasReloadCommand));
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
         {
-            Error = ex is DockerApiException api ? api.Message : ex.Message;
+        }
+        catch (Exception ex)
+        {
+            if (ticket == _openTicket)
+            {
+                Error = ex is DockerApiException api ? api.Message : ex.Message;
+            }
         }
         finally
         {
-            Busy = false;
+            if (ticket == _openTicket)
+            {
+                Busy = false;
+            }
         }
+    }
+
+    /// <summary>
+    /// 按严格 UTF-8 解码。返回(正文, 有没有 BOM, 是不是合法 UTF-8)。
+    /// <para>
+    /// BOM 从正文里剥掉(编辑器里不该有一个看不见的首字符),由 <see cref="EncodeText" /> 写回时补上。
+    /// 不合法时仍然给一份宽松解码的正文 —— 只读地看一眼总比什么都不显示强。
+    /// </para>
+    /// </summary>
+    internal static (string Text, bool Bom, bool Valid) DecodeText(byte[] bytes)
+    {
+        // 注意不能取 StrictUtf8.Preamble:它构造时关了 BOM,那是个空串,StartsWith 恒为真。
+        ReadOnlySpan<byte> preamble = Encoding.UTF8.Preamble;
+        bool bom = bytes.AsSpan().StartsWith(preamble);
+        ReadOnlySpan<byte> body = bom ? bytes.AsSpan(preamble.Length) : bytes;
+        try
+        {
+            return (StrictUtf8.GetString(body), bom, true);
+        }
+        catch (DecoderFallbackException)
+        {
+            return (Encoding.UTF8.GetString(body), bom, false);
+        }
+    }
+
+    /// <summary>把正文编回字节;原文件有 BOM 就照样带上。</summary>
+    internal static byte[] EncodeText(string text, bool bom)
+    {
+        byte[] body = StrictUtf8.GetBytes(text);
+        if (!bom)
+        {
+            return body;
+        }
+        byte[] preamble = Encoding.UTF8.GetPreamble();
+        byte[] result = new byte[preamble.Length + body.Length];
+        preamble.CopyTo(result, 0);
+        body.CopyTo(result, preamble.Length);
+        return result;
     }
 
     /// <summary>
@@ -958,8 +1153,19 @@ public sealed class ContainerFilesViewModel(DockerPanelViewModel shell, string c
 
     private async Task SaveAsync()
     {
-        if (shell.Client is not { } client || OpenFilePath is not { } path || !IsModified)
+        if (shell.Client is not { } client || OpenFilePath is not { } path || !IsModified || IsReadOnly)
         {
+            return;
+        }
+        byte[] content;
+        try
+        {
+            content = EncodeText(EditorText, _hasBom);
+        }
+        catch (EncoderFallbackException)
+        {
+            // 编辑器里混进了孤立的代理项(粘贴来的坏文本):不能编成合法的 UTF-8,就不写。
+            Error = "编辑器里有无法编码成 UTF-8 的字符(孤立的代理项),没有写回。";
             return;
         }
         bool confirmed = await shell.Confirm.AskAsync(shell.BuildConfirm(new()
@@ -988,13 +1194,17 @@ public sealed class ContainerFilesViewModel(DockerPanelViewModel shell, string c
         Busy = true;
         try
         {
-            await client.WriteFileAsync(containerId, path, Encoding.UTF8.GetBytes(EditorText), shell.Lifetime)
+            // 闸门开着的时候编辑器里的字可能又变了:写回去的必须正是"被确认的那一刻"的这一份,
+            // 之后把原文也记成这一份 —— 两者不一致,"未修改"就是在撒谎。
+            string saved = EditorText;
+            content = EncodeText(saved, _hasBom);
+            await client.WriteFileAsync(containerId, path, content, shell.Lifetime)
                         .ConfigureAwait(true);
             Record(path, DescribeEdit());
-            _originalText = EditorText;
-            OnPropertiesChanged(nameof(IsModified), nameof(ModifiedText), nameof(ModifiedLinesText));
-            RebuildEditorLines();
-            _ = shell.Feedback.Notify(FeedbackKind.Success, "已写回容器", $"{path} · {Humanize.Bytes(Encoding.UTF8.GetByteCount(EditorText))}");
+            _originalText = saved;
+            OnPropertiesChanged(nameof(IsModified), nameof(ModifiedText));
+            RefreshDiff();
+            _ = shell.Feedback.Notify(FeedbackKind.Success, "已写回容器", $"{path} · {Humanize.Bytes(content.Length)}");
             await LoadChangesAsync().ConfigureAwait(true);
             if (ReloadAfterSave && HasReloadCommand)
             {

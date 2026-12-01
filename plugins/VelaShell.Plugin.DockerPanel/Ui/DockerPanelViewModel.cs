@@ -93,6 +93,9 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
     /// <summary>建外壳。</summary>
     public DockerPanelViewModel(IPluginContext context)
     {
+        // 令牌在构造时取一次存下:令牌源 Dispose 之后再读 .Token 会抛 ObjectDisposedException,
+        // 而释放之后仍可能有迟到的回调来问"面板还活着吗"。
+        Lifetime = _lifetime.Token;
         Context = context;
         Settings = new(context.Storage);
         Confirm = new();
@@ -162,17 +165,50 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
         });
         ClearFinishedTasksCommand = new RelayCommand(_ => Tasks.ClearFinished());
 
-        RelayCommand.UnhandledCommandError += ex => Feedback.ReportError("操作", ex);
-        Settings.Changed += () =>
+        // 静态事件:订阅者被它强引用着。不在释放时退订的话,每开一次面板,
+        // 整张视图模型图(连同它的客户端与页面)就永远留在内存里。
+        _commandErrorHandler = ex => Feedback.ReportError("操作", ex);
+        RelayCommand.UnhandledCommandError += _commandErrorHandler;
+        Confirm.RejectedWhileBusy += request => Feedback.Status(FeedbackKind.Warning,
+            $"还有一个确认在等你决定 —— 先处理完它,再来「{request.Title}」。");
+        _sparklinesSetting = Settings.InlineSparklines;
+        Settings.Changed += OnSettingsChanged;
+    }
+
+    private readonly Action<Exception> _commandErrorHandler;
+    private bool _sparklinesSetting;
+    private int _disposed;
+
+    // 每次 ConnectAsync(以及会话掉线)都把它加一。每个 await 之后对一下号:
+    // 号变了说明有一次更新的连接(或断开)已经接手,这一次就该收手并把自己建的东西释放掉 ——
+    // 否则两次重连交错时,会留下两条事件流、一个没人释放的隧道,以及一块显示着错误主机的面板。
+    private int _connectGeneration;
+
+    private void OnSettingsChanged()
+    {
+        _ = Settings.SaveAsync(Lifetime);
+        // 「显示已停止」改了要立刻重排列表,不能等下一次刷新。
+        Containers.ReapplyView();
+        // 「自动刷新兜底」要立刻作用到正在跑(或该跑)的那个定时器上,横幅的话也跟着改口。
+        if (!Settings.AutoRefreshFallback)
         {
-            _ = Settings.SaveAsync(_lifetime.Token);
-            // 关掉"实时统计"要立刻停下采样,而不是等下次切页 ——
-            // 那个开关的整个卖点就是省远端开销。
+            StopFallbackTimer();
+        }
+        else if (EventsDegraded)
+        {
+            StartFallbackTimer();
+        }
+        OnPropertiesChanged(nameof(EventsText), nameof(EventsDegradedText));
+        // 关掉"实时统计"要立刻停下采样,而不是等下次切页 —— 那个开关的整个卖点就是省远端开销。
+        // 只在这一项真的变了时才动:别的设置(日志行数之类)不该顺手把采样重启一遍。
+        if (_sparklinesSetting != Settings.InlineSparklines)
+        {
+            _sparklinesSetting = Settings.InlineSparklines;
             if (IsReady)
             {
                 Containers.StartSampling();
             }
-        };
+        }
     }
 
     /// <summary>宿主上下文。</summary>
@@ -200,7 +236,7 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
     public RegistryAuthProvider? RegistryAuth { get; private set; }
 
     /// <summary>面板生命周期令牌。</summary>
-    public CancellationToken Lifetime => _lifetime.Token;
+    public CancellationToken Lifetime { get; }
 
     // ── 端点 ──────────────────────────────────────────────────────
 
@@ -546,9 +582,10 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
     /// <summary>面板打开时调用:读设置、列端点、自动连上唯一那个。</summary>
     public async Task InitializeAsync()
     {
-        await Settings.LoadAsync(_lifetime.Token).ConfigureAwait(true);
+        await Settings.LoadAsync(Lifetime).ConfigureAwait(true);
+        _sparklinesSetting = Settings.InlineSparklines;
         Context.Events.SessionConnected += OnSessionChanged;
-        Context.Events.SessionDisconnected += OnSessionChanged;
+        Context.Events.SessionDisconnected += OnSessionDisconnected;
         await ReloadEndpointsAsync().ConfigureAwait(true);
         // 只有一个可用端点时直接连上 —— 让用户为一个没得选的选择再点一次没有意义。
         EndpointItem[] usable = [.. Endpoints.Where(static e => e.Available)];
@@ -564,7 +601,7 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
         IReadOnlyList<SessionInfo> sessions;
         try
         {
-            sessions = await Context.Sessions.ListAsync(_lifetime.Token).ConfigureAwait(true);
+            sessions = await Context.Sessions.ListAsync(Lifetime).ConfigureAwait(true);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -585,11 +622,7 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
         }
         Ui.Post(() =>
         {
-            Endpoints.Clear();
-            foreach (EndpointItem item in items)
-            {
-                Endpoints.Add(item);
-            }
+            MergeEndpoints(items);
             if (State == PanelConnectionState.NoEndpoint)
             {
                 SetNoEndpoint(sessions.Count(s => s.State == SessionState.Connected));
@@ -597,37 +630,161 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
         });
     }
 
+    /// <summary>端点的身份:本机只有一个;远端按会话 id。</summary>
+    private static string EndpointKey(DockerEndpoint endpoint) =>
+        endpoint.Kind == DockerEndpointKind.Local ? "local" : $"ssh:{endpoint.SessionId}";
+
+    /// <summary>
+    /// 按身份把新列表合进旧列表。
+    /// <para>
+    /// 不能 Clear + Add:<see cref="SelectedEndpoint" /> 指着的是旧实例,整表重建之后它就成了
+    /// 一个不在列表里的孤儿 —— 菜单里看不到选中项,失败页的「重试」改的也是一个没人显示的对象。
+    /// 当前连着的那一项保留自己的状态短语("通道已建立"比"已连接"更准)。
+    /// </para>
+    /// </summary>
+    private void MergeEndpoints(IReadOnlyList<EndpointItem> fresh)
+    {
+        Dictionary<string, EndpointItem> existing = [];
+        foreach (EndpointItem item in Endpoints)
+        {
+            existing[EndpointKey(item.Endpoint)] = item;
+        }
+        List<EndpointItem> merged = [];
+        foreach (EndpointItem item in fresh)
+        {
+            if (existing.Remove(EndpointKey(item.Endpoint), out EndpointItem? current))
+            {
+                bool keepState = ReferenceEquals(current, SelectedEndpoint) && item.Available
+                                 && State is PanelConnectionState.Ready or PanelConnectionState.Failed;
+                if (!keepState)
+                {
+                    current.Update(item.Available, item.StateText, item.StateKind);
+                }
+                merged.Add(current);
+            }
+            else
+            {
+                merged.Add(item);
+            }
+        }
+        // 当前选中的端点即使已经从宿主的会话表里消失,也留在列表里(置灰),
+        // 否则顶栏写着一台菜单里找不到的机器。
+        if (SelectedEndpoint is { } selected && !merged.Contains(selected)
+            && existing.ContainsKey(EndpointKey(selected.Endpoint)))
+        {
+            selected.Update(false, "已断开", FeedbackKind.Error);
+            merged.Add(selected);
+        }
+        for (int i = Endpoints.Count - 1; i >= 0; i--)
+        {
+            if (!merged.Contains(Endpoints[i]))
+            {
+                Endpoints.RemoveAt(i);
+            }
+        }
+        for (int i = 0; i < merged.Count; i++)
+        {
+            int at = Endpoints.IndexOf(merged[i]);
+            if (at < 0)
+            {
+                Endpoints.Insert(i, merged[i]);
+            }
+            else if (at != i)
+            {
+                Endpoints.Move(at, i);
+            }
+        }
+    }
+
     private void OnSessionChanged(SessionInfo session) => _ = ReloadEndpointsAsync();
+
+    /// <summary>
+    /// 一条会话断了。是**当前**这条的话,面板要立刻承认:
+    /// 停掉事件流、采样、日志与终端,翻到"会话已断开"那一屏。
+    /// <para>
+    /// 早先这里只是重列一遍端点 —— 状态还停在「已连接」,事件流在一条死掉的会话上无休止地重试,
+    /// 兜底轮询每 30 秒报一次错,采样每 5 秒失败一次。一块看起来正常、其实全是旧数据的面板。
+    /// </para>
+    /// </summary>
+    private void OnSessionDisconnected(SessionInfo session)
+    {
+        Ui.Post(() =>
+        {
+            if (SelectedEndpoint is { Endpoint: { Kind: DockerEndpointKind.Remote } endpoint } item
+                && endpoint.SessionId == session.SessionId
+                && State is PanelConnectionState.Ready or PanelConnectionState.Connecting)
+            {
+                _ = HandleSessionLostAsync(item);
+            }
+        });
+        _ = ReloadEndpointsAsync();
+    }
+
+    private async Task HandleSessionLostAsync(EndpointItem item)
+    {
+        // 作废任何还在进行中的连接尝试 —— 它们在下一个 await 之后会看到号变了而收手。
+        int generation = ++_connectGeneration;
+        await TearDownConnectionAsync().ConfigureAwait(true);
+        if (generation != _connectGeneration || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+        SetFailed(new DockerUnreachableException("SSH 会话已断开", DockerUnreachableReason.SessionUnavailable), item);
+        Feedback.Status(FeedbackKind.Warning, $"{item.DisplayName} 的 SSH 会话已断开");
+    }
+
+    /// <summary>
+    /// 拆掉当前连接:事件流、采样、各页(日志 / 终端 / 抽屉随页面一起收)、客户端与 compose 通道。
+    /// <para>字段先置空、再等释放 —— 等的过程中别的路径读到的已经是"没有连接"。</para>
+    /// </summary>
+    private async Task TearDownConnectionAsync()
+    {
+        await StopEventStreamAsync().ConfigureAwait(true);
+        Containers.StopSampling();
+        DockerClient? old = Client;
+        Client = null;
+        // 通道跟着连接一起作废 —— 留着旧的,导航栏会显示 Compose 可点,
+        // 点进去却是上一台机器的项目。
+        Compose = null;
+        RegistryAuth = null;
+        OnPropertyChanged(nameof(ComposeAvailable));
+        foreach (PageViewModel page in AllPages)
+        {
+            page.Reset();
+        }
+        if (old is not null)
+        {
+            await old.DisposeAsync().ConfigureAwait(true);
+        }
+    }
 
     /// <summary>
     /// 连到一个端点:建客户端 → 探一次 <c>/version</c> → 起事件流 → 刷新当前页。
     /// </summary>
     public async Task ConnectAsync(EndpointItem? item)
     {
-        if (item is null)
+        if (item is null || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
-        await StopEventStreamAsync().ConfigureAwait(true);
-        if (Client is not null)
-        {
-            await Client.DisposeAsync().ConfigureAwait(true);
-            Client = null;
-        }
-        // 通道跟着连接一起作废 —— 留着旧的,导航栏会显示 Compose 可点,
-        // 点进去却是上一台机器的项目。
-        Compose = null;
-        OnPropertyChanged(nameof(ComposeAvailable));
-        foreach (PageViewModel page in AllPages)
-        {
-            page.Reset();
-        }
+        // 恢复页上的「重试」、主机菜单、设置里的「应用」都直接调这里,完全可能交错 ——
+        // 每一次领一个号,之后每个 await 回来都对一下,不是最新的就收手。
+        int generation = ++_connectGeneration;
         SelectedEndpoint = item;
         State = PanelConnectionState.Connecting;
         RecoveryActions.Clear();
+        await TearDownConnectionAsync().ConfigureAwait(true);
+        if (generation != _connectGeneration)
+        {
+            return;
+        }
 
         DockerEndpoint endpoint = item.Endpoint;
-        string? remembered = await Settings.GetSocketPathAsync(endpoint.DisplayName, _lifetime.Token).ConfigureAwait(true);
+        string? remembered = await Settings.GetSocketPathAsync(endpoint.DisplayName, Lifetime).ConfigureAwait(true);
+        if (generation != _connectGeneration)
+        {
+            return;
+        }
         if (!string.IsNullOrWhiteSpace(remembered) && remembered != endpoint.SocketPath)
         {
             endpoint = endpoint with { SocketPath = remembered };
@@ -640,7 +797,13 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
         var client = new DockerClient(endpoint, transport);
         try
         {
-            SystemVersion version = await client.PingAsync(_lifetime.Token).ConfigureAwait(true);
+            SystemVersion version = await client.PingAsync(Lifetime).ConfigureAwait(true);
+            if (generation != _connectGeneration || Volatile.Read(ref _disposed) != 0)
+            {
+                // 探活期间已经有更新的一次连接(或断开、或面板关了)接手 —— 这条隧道没人要了。
+                await client.DisposeAsync().ConfigureAwait(true);
+                return;
+            }
             Client = client;
             RegistryAuth = new(Context.RemoteFs, endpoint);
             // compose 只有 CLI,所以要一条"跑命令"的通道:远端是 SSH,本机是本地进程。
@@ -656,13 +819,30 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
             StartEventStream();
             // 容器列表 + 统计采样在后台先跑起来:总览页那几张卡靠它喂,
             // 而用户可能整段时间都不会点开容器页。
-            _ = Containers.PrimeAsync(_lifetime.Token);
+            _ = Containers.PrimeAsync(Lifetime);
             await RefreshActiveAsync().ConfigureAwait(true);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
         {
+            // 面板关了:探活中途被掐。隧道要还回去,但这不是一次"连不上"。
+            if (!ReferenceEquals(Client, client))
+            {
+                await client.DisposeAsync().ConfigureAwait(true);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(Client, client))
+            {
+                // 探活之后的步骤(刷新当前页)失败:连接本身是好的,页面自己会报错,不翻成失败页。
+                Feedback.ReportError("连接", ex);
+                return;
+            }
             await client.DisposeAsync().ConfigureAwait(true);
-            SetFailed(ex, item);
+            if (generation == _connectGeneration)
+            {
+                SetFailed(ex, item);
+            }
         }
     }
 
@@ -685,7 +865,7 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
             Feedback.Status(FeedbackKind.Warning, "socket 路径不能为空。");
             return;
         }
-        await Settings.SetSocketPathAsync(item.DisplayName, path, _lifetime.Token).ConfigureAwait(true);
+        await Settings.SetSocketPathAsync(item.DisplayName, path, Lifetime).ConfigureAwait(true);
         SettingsOpen = false;
         OnPropertyChanged(nameof(SocketPathChanged));
         await ConnectAsync(item).ConfigureAwait(true);
@@ -711,7 +891,7 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
         }
         try
         {
-            await Context.Terminal.WriteAsync(endpoint.SessionId, command + "\n", _lifetime.Token)
+            await Context.Terminal.WriteAsync(endpoint.SessionId, command + "\n", Lifetime)
                           .ConfigureAwait(true);
             _ = Feedback.Notify(FeedbackKind.Info, "已送到宿主终端", command);
         }
@@ -844,7 +1024,7 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
     private async Task RefineFailureAsync(EndpointItem item)
     {
         SocketProbeResult probe = await SocketProbe
-            .RunAsync(Context.RemoteExec, item.Endpoint, _lifetime.Token).ConfigureAwait(true);
+            .RunAsync(Context.RemoteExec, item.Endpoint, Lifetime).ConfigureAwait(true);
         // 探测期间用户可能已经换了端点、或者又连上了 —— 那就别再动这一屏。
         if (State != PanelConnectionState.Failed || !ReferenceEquals(SelectedEndpoint, item))
         {
@@ -985,7 +1165,7 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
         {
             try
             {
-                await target.ActivateAsync(_lifetime.Token).ConfigureAwait(true);
+                await target.ActivateAsync(Lifetime).ConfigureAwait(true);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -1003,7 +1183,7 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
         }
         try
         {
-            await page.RefreshAsync(_lifetime.Token).ConfigureAwait(true);
+            await page.RefreshAsync(Lifetime).ConfigureAwait(true);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1055,10 +1235,21 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
     };
 
     /// <inheritdoc />
+    /// <remarks>
+    /// 幂等:宿主关标签时(<c>Closed</c>)与插件停用时(<c>DeactivateAsync</c>)各会调一次。
+    /// 第二次进来什么都不做 —— 否则会去 Cancel 一个已经 Dispose 的令牌源。
+    /// </remarks>
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        _connectGeneration++;
+        RelayCommand.UnhandledCommandError -= _commandErrorHandler;
+        Settings.Changed -= OnSettingsChanged;
         Context.Events.SessionConnected -= OnSessionChanged;
-        Context.Events.SessionDisconnected -= OnSessionChanged;
+        Context.Events.SessionDisconnected -= OnSessionDisconnected;
         Confirm.CancelPending();
         Tasks.CancelAll();
         await _lifetime.CancelAsync().ConfigureAwait(false);
@@ -1070,10 +1261,10 @@ public sealed partial class DockerPanelViewModel : ObservableObject, IAsyncDispo
                 await disposable.DisposeAsync().ConfigureAwait(false);
             }
         }
-        if (Client is not null)
+        if (Client is { } client)
         {
-            await Client.DisposeAsync().ConfigureAwait(false);
             Client = null;
+            await client.DisposeAsync().ConfigureAwait(false);
         }
         _lifetime.Dispose();
     }

@@ -80,10 +80,15 @@ public sealed class ShellCommand
     public bool IsWrite => Kind switch
     {
         ShellCommandKind.Collection => Method?.Name is { } name && (ShellParser.CollectionWrites.Contains(name)
-            || name == "aggregate" && Method.Arg(0) is BsonArray pipeline && pipeline.Any(static s => s is BsonDocument d && (d.Contains("$out") || d.Contains("$merge")))),
+            || name == "aggregate" && Method.Arg(0) is BsonArray pipeline && ShellParser.WritesPipeline(pipeline)),
         ShellCommandKind.Database => Method?.Name is "createCollection" or "dropDatabase" or "createView"
-            || Method?.Name is "runCommand" or "adminCommand" && Method.Arg(0) is BsonDocument command && command.ElementCount > 0
-               && ShellParser.WriteCommands.Contains(command.GetElement(0).Name),
+            || Method?.Name == "aggregate" && Method.Arg(0) is BsonArray dbPipeline && ShellParser.WritesPipeline(dbPipeline)
+            || Method?.Name is "runCommand" or "adminCommand" && Method.Arg(0) switch
+            {
+                BsonDocument command => ShellParser.IsWriteCommand(command),
+                BsonString name => ShellParser.IsWriteCommand(new BsonDocument(name.Value, 1)),
+                _ => false
+            },
         _ => false
     };
 }
@@ -128,7 +133,11 @@ public static class ShellParser
         "dropIndexes", "drop", "renameCollection"
     };
 
-    /// <summary>经 <c>runCommand</c> 发出时算写操作的命令名。</summary>
+    /// <summary>
+    /// 经 <c>runCommand</c> 发出时算写操作的典型命令名(只作文档与旧调用方参考)。
+    /// **判断一律走 <see cref="IsWriteCommand" />**:那里是白名单 —— 不在只读名单里的命令都算写,
+    /// 黑名单永远列不全(grantPrivilegesToRole、dropAllUsersFromDatabase、shardCollection、replSetStepDown …)。
+    /// </summary>
     public static IReadOnlySet<string> WriteCommands { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "insert", "update", "delete", "findAndModify", "drop", "dropDatabase", "create", "createIndexes", "dropIndexes",
@@ -136,6 +145,60 @@ public static class ShellParser
         "grantRolesToUser", "revokeRolesFromUser", "convertToCapped", "cloneCollectionAsCapped", "compact", "reIndex",
         "applyOps", "shutdown", "killOp", "setParameter", "fsync"
     };
+
+    /// <summary>
+    /// 确定只读的命令(白名单)。<c>aggregate</c> / <c>mapReduce</c> / <c>explain</c> / <c>profile</c> / <c>validate</c>
+    /// 要看参数,在 <see cref="IsWriteCommand" /> 里单独判断。
+    /// </summary>
+    public static IReadOnlySet<string> ReadOnlyCommands { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "find", "getMore", "killCursors", "count", "distinct", "listCollections", "listIndexes", "listDatabases", "listSearchIndexes",
+        "collStats", "dbStats", "dataSize", "serverStatus", "hello", "isMaster", "buildInfo", "ping", "connectionStatus",
+        "usersInfo", "rolesInfo", "getParameter", "getClusterParameter", "hostInfo", "currentOp", "top", "replSetGetStatus",
+        "replSetGetConfig", "getLog", "getCmdLineOpts", "listCommands", "whatsmyuri", "lockInfo", "connPoolStats",
+        "shardConnPoolStats", "listShards", "isdbgrid", "getShardMap", "getShardVersion", "balancerStatus",
+        "getDefaultRWConcern", "dbHash", "planCacheListFilters", "features", "getFreeMonitoringStatus"
+    };
+
+    /// <summary>
+    /// <c>runCommand</c> / <c>adminCommand</c> 的命令文档会不会写库。白名单:只有确定只读的才放过,其余一律算写 ——
+    /// 只读模式的护栏宁可多拦一条,也不能被一个没列进黑名单的命令绕过去。
+    /// </summary>
+    /// <param name="command">命令文档(第一个键是命令名)。</param>
+    /// <returns>会不会写。</returns>
+    public static bool IsWriteCommand(BsonDocument command)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        if (command.ElementCount == 0)
+        {
+            return false;
+        }
+        BsonElement first = command.GetElement(0);
+        switch (first.Name.ToLowerInvariant())
+        {
+            case "aggregate":
+                return command.GetValue("pipeline", null) is BsonArray pipeline && WritesPipeline(pipeline);
+            case "mapreduce":
+                // 只有 out: { inline: 1 } 是只读;out 写到集合(replace / merge / reduce)就是写。
+                return !(command.GetValue("out", null) is BsonDocument output && output.Contains("inline"));
+            case "explain":
+                // explain 本身不执行写,但内层命令按它自己的形状判断(与 mongosh 的只读模式口径一致,宁严勿宽)。
+                return first.Value is not BsonDocument inner || IsWriteCommand(inner);
+            case "profile":
+                // { profile: -1 } 只是读当前级别;0 / 1 / 2 会改实例的设置。
+                return !(first.Value.IsNumeric && first.Value.ToInt32() == -1);
+            case "validate":
+                return command.GetValue("repair", false).ToBoolean() || command.GetValue("fixMultikey", false).ToBoolean();
+            default:
+                return !ReadOnlyCommands.Contains(first.Name);
+        }
+    }
+
+    /// <summary>管道里有没有写出的阶段(<c>$out</c> / <c>$merge</c>)。</summary>
+    /// <param name="pipeline">管道。</param>
+    /// <returns>会不会写。</returns>
+    public static bool WritesPipeline(BsonArray pipeline) =>
+        pipeline.Any(static s => s is BsonDocument d && (d.Contains("$out") || d.Contains("$merge")));
 
     /// <summary>库级方法(<c>db.xxx()</c> 里不是集合名的那些)。</summary>
     public static IReadOnlySet<string> DatabaseMethods { get; } = new HashSet<string>(StringComparer.Ordinal)

@@ -37,6 +37,18 @@ internal sealed class MonitorTabViewModel : WorkspaceTab
     private readonly Dictionary<string, string> _indexBuilds = [with(StringComparer.Ordinal)];
     private readonly SemaphoreSlim _tickGate = new(1, 1);
     private ServerSample? _last;
+
+    /// <summary>
+    /// 算率值用的上一次采样。采样一停(切走、暂停)就作废:不然恢复后的第一个率值是整段停顿期的平均,
+    /// 却被画在"现在"那一根柱子上。<see cref="_last" /> 留着给界面显示当前连接数。
+    /// </summary>
+    private ServerSample? _rateBase;
+
+    /// <summary>每停一次采样加一:停之前已经发出去的那一轮回来时,不再把它的采样当作率值基准。</summary>
+    private int _samplingEpoch;
+
+    /// <summary>低频项(Oplog、存储 Top、profiler 级别、慢查询计数)在采样之外跑的那个任务;同一时刻至多一个。</summary>
+    private Task? _background;
     private BsonDocument? _lastStatus;
     private BsonDocument? _lastReplStatus;
     private BsonDocument? _replConfig;
@@ -446,6 +458,8 @@ internal sealed class MonitorTabViewModel : WorkspaceTab
         else
         {
             _poller.Stop();
+            _rateBase = null;
+            _samplingEpoch++;
         }
     }
 
@@ -479,6 +493,7 @@ internal sealed class MonitorTabViewModel : WorkspaceTab
     {
         MongoConnection connection = Workspace.Connection;
         DateTime now = DateTime.UtcNow;
+        int epoch = _samplingEpoch;
         BsonDocument status;
         try
         {
@@ -497,9 +512,10 @@ internal sealed class MonitorTabViewModel : WorkspaceTab
         _failureShown = false;
         _lastStatus = status;
         var sample = ServerSample.Parse(status, now);
-        ServerSample? previous = _last;
+        // 采样停过(epoch 变了):这一轮只当新的基准,不出率值。
+        ServerSample? previous = epoch == _samplingEpoch ? _rateBase : null;
         RateSample? rate = previous is null ? null : RateSample.Between(previous, sample);
-        if (previous is not null && sample.Uptime < previous.Uptime)
+        if (_last is { } before && sample.Uptime < before.Uptime)
         {
             // 服务器重启过:旧计数器作废,历史从头攒。
             _history.Clear();
@@ -509,28 +525,14 @@ internal sealed class MonitorTabViewModel : WorkspaceTab
             _history.Add(rate);
         }
         _last = sample;
+        if (epoch == _samplingEpoch)
+        {
+            _rateBase = sample;
+        }
 
         await SampleReplicaAsync(now, token).ConfigureAwait(true);
         await TrackIndexBuildsAsync(previous, sample, now, token).ConfigureAwait(true);
-        if (now - _oplogAt > TimeSpan.FromSeconds(60))
-        {
-            _oplogAt = now;
-            await LoadOplogAsync(token).ConfigureAwait(true);
-        }
-        if (now - _storageAt > TimeSpan.FromSeconds(120))
-        {
-            _storageAt = now;
-            await LoadStorageAsync(token).ConfigureAwait(true);
-        }
-        if (now - _profileLevelsAt > TimeSpan.FromMinutes(5))
-        {
-            _profileLevelsAt = now;
-            await LoadProfileLevelsAsync(token).ConfigureAwait(true);
-        }
-        if (now - _slowCheckedAt > TimeSpan.FromSeconds(60))
-        {
-            await CheckSlowQueriesAsync(now, token).ConfigureAwait(true);
-        }
+        StartBackgroundWork(now, token);
         if (token.IsCancellationRequested || _disposed)
         {
             return;
@@ -546,6 +548,61 @@ internal sealed class MonitorTabViewModel : WorkspaceTab
         PruneEvents(now);
         UpdateStatus();
     }
+
+    /// <summary>
+    /// 低频项放到采样之外:存储 Top 一次最多上百次 <c>$collStats</c>、profiler 级别每库一次 —— 串在采样里,
+    /// 那一轮就晚了好几秒,下一个率值的时间差被拉长、柱子跟着失真。这里另起一个任务跑,
+    /// 上一个没跑完就不再起(不重叠),各项的时间戳在做完时才记,被取消的下一轮再补。
+    /// </summary>
+    private void StartBackgroundWork(DateTime now, CancellationToken token)
+    {
+        if (_background is { IsCompleted: false } || token.IsCancellationRequested || _disposed)
+        {
+            return;
+        }
+        bool oplog = now - _oplogAt > TimeSpan.FromSeconds(60);
+        bool storage = now - _storageAt > TimeSpan.FromSeconds(120);
+        bool levels = now - _profileLevelsAt > TimeSpan.FromMinutes(5);
+        bool slow = now - _slowCheckedAt > TimeSpan.FromSeconds(60);
+        if (oplog || storage || levels || slow)
+        {
+            _background = RunBackgroundAsync(oplog, storage, levels, slow, token);
+        }
+    }
+
+    private async Task RunBackgroundAsync(bool oplog, bool storage, bool levels, bool slow, CancellationToken token)
+    {
+        try
+        {
+            if (oplog)
+            {
+                await LoadOplogAsync(token).ConfigureAwait(true);
+                _oplogAt = DateTime.UtcNow;
+            }
+            if (storage && !_disposed)
+            {
+                await LoadStorageAsync(token).ConfigureAwait(true);
+                _storageAt = DateTime.UtcNow;
+            }
+            if (levels && !_disposed)
+            {
+                await LoadProfileLevelsAsync(token).ConfigureAwait(true);
+                _profileLevelsAt = DateTime.UtcNow;
+            }
+            // 慢查询要用刚读到的 profiler 级别:放在它之后。
+            if (slow && !_disposed && !token.IsCancellationRequested)
+            {
+                await CheckSlowQueriesAsync(DateTime.UtcNow, token).ConfigureAwait(true);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 切走 / 暂停:没做完的项时间戳没记,下次采样再补。
+        }
+    }
+
+    /// <summary>测试用:等后台低频项这一轮跑完。</summary>
+    internal Task BackgroundWork => _background ?? Task.CompletedTask;
 
     private void Fail(Exception ex)
     {
@@ -783,12 +840,14 @@ internal sealed class MonitorTabViewModel : WorkspaceTab
                     $"{i.Database}.{i.Collection}\n" + Loc.Format("Mon_StorageTip", BsonText.Bytes(i.Data), BsonText.Bytes(i.Index))))
             ];
             StorageSubtitle = Loc.Format("Mon_StorageSubtitle", oneDb && top.Count > 0 ? top[0].Database : Loc["Mon_StorageAllDbs"]);
+            // 只有真的读成功了才能说"没有集合";读失败时副标题里是原因,不能再同时说"空"。
+            StorageEmpty = true;
         }
         catch (Exception ex) when (ex is MongoException or TimeoutException)
         {
             StorageSubtitle = MongoConnector.Describe(ex);
+            StorageEmpty = false;
         }
-        StorageEmpty = true;
         RaisePropertyChanged(nameof(StorageEmpty));
     }
 
@@ -915,8 +974,9 @@ internal sealed class MonitorTabViewModel : WorkspaceTab
                     _ = _indexBuilds.Remove(opid);
                 }
             }
-            catch (MongoCommandException)
+            catch (MongoCommandException ex) when (ex.Code == 13)
             {
+                // 只有"没权限"(Unauthorized)才永久放弃 $currentOp;其余命令错误(超时、主从切换)下一轮再试。
                 _currentOpDenied = true;
             }
             catch (Exception ex) when (ex is MongoException or TimeoutException)
@@ -1108,12 +1168,14 @@ internal sealed class MonitorTabViewModel : WorkspaceTab
             labels[^1] += " " + Loc["Mon_Now"];
         }
         OpsLabels = labels;
+        // 没采到样的桶(标签页隐藏期间、刚启动那段)给 NaN:图上画成空位,而不是一根读作"没流量"的 0。
+        static double Gap(RateBucket b, double value) => b.Samples > 0 ? value : double.NaN;
         OpsSeries =
         [
-            new("query", "MongoChart1", [.. buckets.Select(static b => b.Query)]),
-            new("insert", "MongoChart2", [.. buckets.Select(static b => b.Insert)]),
-            new("update", "MongoChart3", [.. buckets.Select(static b => b.Update)]),
-            new("delete", "MongoChart4", [.. buckets.Select(static b => b.Delete)])
+            new("query", "MongoChart1", [.. buckets.Select(static b => Gap(b, b.Query))]),
+            new("insert", "MongoChart2", [.. buckets.Select(static b => Gap(b, b.Insert))]),
+            new("update", "MongoChart3", [.. buckets.Select(static b => Gap(b, b.Update))]),
+            new("delete", "MongoChart4", [.. buckets.Select(static b => Gap(b, b.Delete))])
         ];
         string bar = BarText(set.BarSeconds);
         OpsSubtitle = set.Covered >= window
@@ -1128,7 +1190,7 @@ internal sealed class MonitorTabViewModel : WorkspaceTab
             new("delete", "MongoChart4", MonitorFormat.Rate(latest?.Delete ?? 0))
         ];
         ConnLabels = labels;
-        ConnSeries = [new(Loc["Mon_ConnSeries"], "MongoChart1", [.. buckets.Select(static b => b.Connections)])];
+        ConnSeries = [new(Loc["Mon_ConnSeries"], "MongoChart1", [.. buckets.Select(static b => Gap(b, b.Connections))])];
         OpsMax = MonitorFormat.NiceThirds(buckets.Select(static b => b.Query + b.Insert + b.Update + b.Delete).DefaultIfEmpty(0).Max());
         ConnMax = MonitorFormat.NiceThirds(buckets.Select(static b => b.Connections).DefaultIfEmpty(0).Max());
         long current = _last?.Connections ?? 0;

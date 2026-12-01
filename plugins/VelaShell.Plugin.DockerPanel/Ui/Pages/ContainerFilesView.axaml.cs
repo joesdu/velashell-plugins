@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
@@ -23,39 +24,90 @@ public sealed partial class ContainerFilesView : UserControl
         AddHandler(DragDrop.DropEvent, OnDrop);
     }
 
+    private TextBox? _editor;
+    // 行首偏移表(第 i 行从 _lineStarts[i] 开始),只在文本变了时重建一次;
+    // 光标移动走二分查找。早先每次光标移动都从头数一遍换行符 —— 在一个两万行的文件尾部按方向键,
+    // 每一下都是一次全文扫描。
+    private readonly List<int> _lineStarts = [0];
+    private string? _indexedText;
+
     /// <inheritdoc />
     protected override void OnLoaded(RoutedEventArgs e)
     {
         base.OnLoaded(e);
+        // 视图在页签之间切来切去时会反复 Loaded / Unloaded:每次都 += 的话,
+        // 同一个处理器挂上好几份,光标每动一下就报好几次。
+        DetachEditor();
         if (this.FindControl<TextBox>("Editor") is { } editor)
         {
+            _editor = editor;
             // 光标位置要在**每次选区变化**时报,不只是敲字时 —— 点一下也会移动光标。
-            editor.PropertyChanged += (_, args) =>
-            {
-                if (args.Property == TextBox.CaretIndexProperty
-                    && DataContext is ContainerFilesViewModel viewModel)
-                {
-                    ReportCaret(viewModel, editor);
-                }
-            };
+            editor.PropertyChanged += OnEditorPropertyChanged;
         }
     }
 
-    private static void ReportCaret(ContainerFilesViewModel viewModel, TextBox editor)
+    /// <inheritdoc />
+    protected override void OnUnloaded(RoutedEventArgs e)
+    {
+        DetachEditor();
+        base.OnUnloaded(e);
+    }
+
+    private void DetachEditor()
+    {
+        if (_editor is { } editor)
+        {
+            editor.PropertyChanged -= OnEditorPropertyChanged;
+            _editor = null;
+        }
+    }
+
+    private void OnEditorPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs args)
+    {
+        if (args.Property == TextBox.CaretIndexProperty
+            && sender is TextBox editor
+            && DataContext is ContainerFilesViewModel viewModel)
+        {
+            ReportCaret(viewModel, editor);
+        }
+    }
+
+    private void ReportCaret(ContainerFilesViewModel viewModel, TextBox editor)
     {
         string text = editor.Text ?? "";
-        int caret = Math.Clamp(editor.CaretIndex, 0, text.Length);
-        int line = 1;
-        int lineStart = 0;
-        for (int i = 0; i < caret; i++)
+        if (!ReferenceEquals(text, _indexedText))
         {
-            if (text[i] == '\n')
+            _lineStarts.Clear();
+            _lineStarts.Add(0);
+            for (int i = text.IndexOf('\n'); i >= 0; i = text.IndexOf('\n', i + 1))
             {
-                line++;
-                lineStart = i + 1;
+                _lineStarts.Add(i + 1);
+            }
+            _indexedText = text;
+        }
+        int caret = Math.Clamp(editor.CaretIndex, 0, text.Length);
+        (int line, int column) = LocateCaret(_lineStarts, caret);
+        viewModel.ReportCaret(line, column);
+    }
+
+    /// <summary>在行首偏移表里二分出光标所在的行与列(都从 1 开始)。</summary>
+    internal static (int Line, int Column) LocateCaret(IReadOnlyList<int> lineStarts, int caret)
+    {
+        int lo = 0;
+        int hi = lineStarts.Count - 1;
+        while (lo < hi)
+        {
+            int mid = (lo + hi + 1) / 2;
+            if (lineStarts[mid] <= caret)
+            {
+                lo = mid;
+            }
+            else
+            {
+                hi = mid - 1;
             }
         }
-        viewModel.ReportCaret(line, caret - lineStart + 1);
+        return (lo + 1, caret - lineStarts[lo] + 1);
     }
 
     private void OnDragOver(object? sender, DragEventArgs e)

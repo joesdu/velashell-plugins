@@ -248,6 +248,7 @@ internal sealed class ConnectionDialogViewModel : DialogViewModel, IDisposable
     private string _topology;
     private string _srvHost = "";
     private string _uri = "";
+    private string? _uriPassword;
     private string _replicaSet;
     private string _database;
     private string _readPreference;
@@ -308,13 +309,16 @@ internal sealed class ConnectionDialogViewModel : DialogViewModel, IDisposable
         ];
         _environment = profile.Get(MongoSettings.KeyEnvironment, "development");
         _topology = profile.Get(MongoSettings.KeyTopology, "hosts");
+        string? uriUser = null;
         switch (s.Topology)
         {
             case MongoTopology.Srv:
                 _srvHost = profile.Host;
                 break;
             case MongoTopology.Uri:
-                _uri = profile.Host;
+                // 框里只放不带凭据的 URI:早先存进来的 user:pass@ 拆到用户名栏与内存里(保存时口令进密钥库),
+                // 不在界面上露出明文口令。
+                (_uri, uriUser, _uriPassword) = StripCredentials(profile.Host);
                 break;
         }
         Hosts.Add(new HostRowViewModel(s.Topology == MongoTopology.Hosts ? profile.Host : "",
@@ -329,7 +333,12 @@ internal sealed class ConnectionDialogViewModel : DialogViewModel, IDisposable
         _readPreference = s.ReadPreference;
         _mechanism = s.AuthMechanism;
         _authSource = s.AuthSource;
-        _username = profile.Username;
+        _username = profile.Username.Length > 0 ? profile.Username : uriUser ?? "";
+        if (!string.Equals(_username, uriUser, StringComparison.Ordinal))
+        {
+            // 用户名栏另填了账号:连接时以那一栏为准(MongoConnection.BuildSettings),URI 里那个口令本来就不用。
+            _uriPassword = null;
+        }
         _sshEnabled = s.JumpSessionId.Length > 0;
         _tlsEnabled = s.UseTls;
         _tlsCaFile = s.TlsCaFile;
@@ -1083,7 +1092,35 @@ internal sealed class ConnectionDialogViewModel : DialogViewModel, IDisposable
         {
             return Password;
         }
-        return await _shell.Profiles.GetPasswordAsync(_passwordFrom ?? _original.Id).ConfigureAwait(true);
+        string stored = await _shell.Profiles.GetPasswordAsync(_passwordFrom ?? _original.Id).ConfigureAwait(true);
+        return stored.Length == 0 && _uriPassword is { Length: > 0 } fromUri ? fromUri : stored;
+    }
+
+    /// <summary>
+    /// 把 URI 里的 <c>user:pass@</c> 拆出来:返回不带凭据的 URI、用户名与口令。没有凭据(或解析不了)时原样返回,
+    /// 不让驱动把串重新排一遍。口令只该进宿主的密钥库,不进插件存储里的连接串。
+    /// </summary>
+    /// <param name="uri">连接串。</param>
+    /// <returns>(不带凭据的 URI, 用户名, 口令)。</returns>
+    internal static (string Uri, string? Username, string? Password) StripCredentials(string uri)
+    {
+        try
+        {
+            var builder = new MongoDB.Driver.MongoUrlBuilder(uri.Trim());
+            if (builder.Username is null && builder.Password is null)
+            {
+                return (uri, null, null);
+            }
+            string? username = builder.Username;
+            string? password = builder.Password;
+            builder.Username = null;
+            builder.Password = null;
+            return (builder.ToString(), username, password);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return (uri, null, null);
+        }
     }
 
     private async Task TestAsync()
@@ -1178,12 +1215,28 @@ internal sealed class ConnectionDialogViewModel : DialogViewModel, IDisposable
     private async Task SaveAsync(bool connect)
     {
         MongoProfile profile = ToProfile();
+        string? uriPassword = _uriPassword;
+        if (_topology == "uri")
+        {
+            // URI 里写了 user:pass@:用户名挪到用户名栏(那一栏空着时),口令走下面存密钥库那条路,
+            // 存进插件存储的只是不带凭据的 URI —— 不然口令明文落盘,再打开编辑时还原样显示在框里。
+            (string clean, string? uriUser, string? fromUri) = StripCredentials(profile.Host);
+            profile.Host = clean;
+            if (uriUser is { Length: > 0 } && profile.Username.Length == 0)
+            {
+                profile.Username = uriUser;
+            }
+            if (fromUri is not null && string.Equals(profile.Username, uriUser, StringComparison.Ordinal))
+            {
+                uriPassword = fromUri;
+            }
+        }
         if (Validate(profile) is { } problem)
         {
             Error = problem;
             return;
         }
-        // 口令:填了就存;匿名就把存着的删掉;复制来的连接带上原来那条的;其余(编辑时留空)不动。
+        // 口令:填了就存;匿名就把存着的删掉;URI 里带的存进密钥库;复制来的连接带上原来那条的;其余(编辑时留空)不动。
         string? password;
         if (Password.Length > 0)
         {
@@ -1193,9 +1246,22 @@ internal sealed class ConnectionDialogViewModel : DialogViewModel, IDisposable
         {
             password = "";
         }
+        else if (uriPassword is { Length: > 0 })
+        {
+            password = uriPassword;
+        }
         else if (_passwordFrom is not null)
         {
-            password = await _shell.Profiles.GetPasswordAsync(_passwordFrom).ConfigureAwait(true);
+            try
+            {
+                password = await _shell.Profiles.GetPasswordAsync(_passwordFrom).ConfigureAwait(true);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // 密钥库读不出来:说清楚,别让「保存」一声不响地什么都没做(命令外壳会吞掉异常)。
+                Error = Loc.Format("Conn_SaveFailed", MongoConnector.Describe(ex));
+                return;
+            }
         }
         else
         {

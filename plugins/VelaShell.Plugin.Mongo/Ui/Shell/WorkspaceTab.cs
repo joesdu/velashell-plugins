@@ -196,4 +196,32 @@ internal abstract class WorkspaceTab : ObservableObject, IDisposable
     public virtual void Dispose()
     {
     }
+
+    /// <summary>
+    /// 在服务器上按 comment 标记 killOp,不等结果(查询被新查询顶掉、标签页关了时用)。
+    /// 只取消本地令牌的话,客户端不等了,服务器上的 COLLSCAN 照跑到 maxTimeMS —— 生产库上要拦的正是那种查询。
+    /// 失败只记日志:操作多半已经自己结束了。
+    /// </summary>
+    /// <param name="comment">发起操作时打的标记;<see langword="null" /> 不做事。</param>
+    protected void KillOnServer(string? comment)
+    {
+        if (comment is null || Owner is not { } workspace)
+        {
+            return;
+        }
+        Core.MongoConnection connection = workspace.Connection;
+        VelaShell.PluginSdk.Logging.IPluginLogger log = workspace.Log;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                _ = await connection.KillByCommentAsync(comment, timeout.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is MongoDB.Driver.MongoException or TimeoutException or OperationCanceledException or ObjectDisposedException)
+            {
+                log.Info($"killOp for {comment} failed: {ex.Message}");
+            }
+        });
+    }
 }

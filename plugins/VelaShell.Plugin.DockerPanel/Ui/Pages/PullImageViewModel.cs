@@ -380,8 +380,10 @@ public sealed class PullImageViewModel : ObservableObject, IAsyncDisposable
         _startedAt = DateTimeOffset.UtcNow;
         _lastSample = _startedAt;
         _lastBytes = 0;
-        _cts = CancellationTokenSource.CreateLinkedTokenSource(_shell.Lifetime);
         _task = _shell.Tasks.Start("Docker.arrow-down-to-line", $"拉取 {FullReference}", indeterminate: false);
+        // 两头都能取消:对话框里的「取消」,以及转入后台之后任务中心里那颗 ×。
+        // 只链面板生命周期的话,后者按下去什么都不会发生。
+        _cts = CancellationTokenSource.CreateLinkedTokenSource(_shell.Lifetime, _task.Token);
         string reference = Reference.Trim();
         string tag = Tag.Trim();
         string platform = Platform.Trim();
@@ -393,6 +395,8 @@ public sealed class PullImageViewModel : ObservableObject, IAsyncDisposable
                 : null;
             await client.PullImageAsync(reference, tag, platform, allTags, header,
                 new DirectProgress<PullProgressFrame>(OnFrame), _cts.Token).ConfigureAwait(true);
+            // 最后一帧不必再等一个节拍。
+            ApplyProgress();
             _task.Finish(PanelTaskState.Succeeded, "完成", _aggregator.Summary);
             DoneElapsed = Humanize.Duration(DateTimeOffset.UtcNow - _startedAt);
             DoneSize = _aggregator.TotalBytes > 0
@@ -418,22 +422,35 @@ public sealed class PullImageViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 一帧进度到了。在**读流的线程**上被调用:聚合器自己带锁,可以直接吃;
+    /// 界面那一侧(层列表、速率、任务中心)压到每 100ms 最多刷新一次 ——
+    /// daemon 一秒能推上百帧,逐帧 Post 就是逐帧排版。
+    /// </summary>
     private void OnFrame(PullProgressFrame frame)
     {
         _aggregator.Accept(frame);
-        Ui.Post(() =>
+        (_progressThrottle ??= new UiThrottle(ApplyProgress)).Request();
+    }
+
+    private UiThrottle? _progressThrottle;
+
+    private void ApplyProgress()
+    {
+        if (Stage != PullStage.Running)
         {
-            Progress = _aggregator.Progress;
-            SummaryText = _aggregator.Summary;
-            if (_task is { } task)
-            {
-                task.Progress = _aggregator.Progress;
-                task.Detail = _aggregator.Summary;
-            }
-            UpdateSpeed();
-            SyncLayers();
-            OnPropertiesChanged(nameof(BytesText), nameof(ReusedText), nameof(HasReused));
-        });
+            return;
+        }
+        Progress = _aggregator.Progress;
+        SummaryText = _aggregator.Summary;
+        if (_task is { IsRunning: true } task)
+        {
+            task.Progress = _aggregator.Progress;
+            task.Detail = _aggregator.Summary;
+        }
+        UpdateSpeed();
+        SyncLayers();
+        OnPropertiesChanged(nameof(BytesText), nameof(ReusedText), nameof(HasReused));
     }
 
     private void UpdateSpeed()

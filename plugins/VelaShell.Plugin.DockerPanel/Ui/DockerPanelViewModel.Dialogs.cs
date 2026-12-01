@@ -197,7 +197,12 @@ public sealed partial class DockerPanelViewModel
                 $"{(form.ContainerName.Length > 0 ? form.ContainerName : Humanize.ShortId(created.Id))} · {image}");
             await GoToAsync(PanelPage.Containers).ConfigureAwait(true);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
+        {
+            // 从任务中心取消(或面板关闭)也得把任务收尾,不然它会一直挂在"进行中"。
+            task.Finish(PanelTaskState.Cancelled, "已取消");
+        }
+        catch (Exception ex)
         {
             task.Finish(PanelTaskState.Failed, "失败", ex.Message);
             Feedback.ReportError("运行容器", ex);

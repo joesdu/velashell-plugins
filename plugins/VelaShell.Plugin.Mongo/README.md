@@ -37,7 +37,17 @@ Navicat 式的对象树与大图标工具栏,补齐 Compass 的聚合管道、Sc
 - **连接由插件自己管**:已保存的连接进插件存储(`MongoProfileStore`,键 `connections`),**口令进宿主的加密密钥库**
   (`ISecretsApi`,按连接 id),不写进连接串、不写进插件存储。SSH 跳板经宿主里已保存的 SSH 连接转发
   (`ISessionsApi.OpenAsync` + `IRemoteTunnelApi.OpenTcpAsync`,本机回环上起转发端口)—— 插件一行 SSH 代码都不写,
-  也碰不到跳板机的凭据;几条连接走同一台跳板时共用一条会话,只关本插件开的那条。
+  也碰不到跳板机的凭据;几条连接走同一台跳板时共用一条会话,只关本插件开的那条(并发连同一台跳板时后到者自己开的那条当场关掉;
+  跳板会话断了,下一次开流时查实后重开一条再试一次)。连接串形态经跳板时"主机"一栏仍是整条连接串,驱动按串里的选项连、
+  服务器换成本机转发端口并直连;`mongodb+srv://` 不能走跳板(报 `Conn_SshNoSrv`,不悄悄绕过跳板直连)。经跳板的 TLS 由插件拿证书的
+  SAN / CN 对真实目标主机核对(驱动连的是 127.0.0.1,系统校验的主机名必然对不上)。
+- **连接串形态的选项以连接串为准**:`readPreference` / `appName` / `connectTimeoutMS` / `serverSelectionTimeoutMS` / `compressors`
+  写在连接串里时,只有用户在表单里显式改过(设置键存在)才覆盖 —— 与连接串预览一致。
+- **CSV / XLSX 导出默认无损**:Decimal128 原样全精度、日期写 ISO 8601 UTC(带毫秒);"保留 2 位"、"本地时间"要在字段表里显式选。
+  XLSX 里超过 2^53 的 Int64、有效位数超过 double 的 Decimal128 写成文本(写成数字 Excel 会悄悄改值)。导入时逗号只在合法千分位里才去掉,
+  `1,5` 这种报错而不是变成 15。
+- **查询历史落盘前脱敏**:`pwd` / `password` / `passwordDigest` 后的字符串字面量、`changeUserPassword` / `db.auth` 的口令实参、
+  连接串里的口令换成星号(`passwordPrompt()` 原样),每条最多存 8 KB。
 - **数据传输的"目标连接"**:本插件此刻开着的连接(`MongoSessionRegistry`)或手填一条连接串。
 
 ## 与设计稿 / DESIGN.md 的偏离(刻意的)
@@ -120,6 +130,10 @@ Navicat 式的对象树与大图标工具栏,补齐 Compass 的聚合管道、Sc
 | 设计稿底部那行状态栏 | 面板自己画一条 24px 状态条:当前连接 · 范围 · 当前标签的状态(待提交数等并在标签的那一段里);没有「UTF-8」那一格 | 面板没有宿主状态栏可用(那是会话标签的);编码对 MongoDB 无意义 |
 | 时序集合不能「创建后立即编辑验证规则」 | 服务器不允许给时序集合设 validator,对话框里这一项置灰 |
 | 弹出层(补全、右键菜单、类型菜单)不进 headless 截图 | 它们是独立的顶层窗口;接线由单测覆盖 |
+| 查询编辑器的 `.readPref()` / `.readConcern()` 报"不支持" | 读偏好跟连接走;`.min()` / `.max()` / `.returnKey()` / `.showRecordId()` / `.noCursorTimeout()` / `.count(true)` 照常落到驱动 |
+| 只读模式下 `runCommand` 只放行白名单里的只读命令 | `ShellParser.IsWriteCommand`:黑名单永远列不全;`aggregate` 看有没有 `$out` / `$merge`,`mapReduce` 只有 `out: { inline: 1 }` 算读,`explain` 看内层 |
+| 只有集合级权限的用户,集合列表里没有选项(capped、验证规则等) | 库级 `listCollections` 被拒时退回 `nameOnly + authorizedCollections`,服务器只回名字与类型 |
+| 执行计划在 SBE(`explainVersion: "2"`)下各阶段只有返回数 / 扫描键数 | 阶段树按 `queryPlan` 建,统计按 `planNodeId` 从槽位树里取;读出文档数、works 槽位树里没有对应量 |
 
 ## 开发
 

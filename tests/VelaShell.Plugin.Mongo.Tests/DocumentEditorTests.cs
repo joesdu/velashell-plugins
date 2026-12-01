@@ -906,11 +906,11 @@ public sealed class DocumentEditorTests
         var update = new BsonDocument("$set", new BsonDocument { ["status"] = "shipped", ["discount"] = -20.0 });
         string text = DocumentEditorFormat.Command("orders", "updateOne", new BsonDocument("_id", ObjectId.Parse("66f5c2a1d38b5e1a0c7fe3b7")), update);
         Assert.AreEqual(
-            "db.orders.updateOne(\n  { _id: ObjectId(\"66f5c2a1d38b5e1a0c7fe3b7\") },\n  { $set: {\n      status: \"shipped\",\n      discount: -20\n  } }\n)",
+            "db.orders.updateOne(\n  { _id: ObjectId(\"66f5c2a1d38b5e1a0c7fe3b7\") },\n  { $set: {\n      status: \"shipped\",\n      discount: -20.0\n  } }\n)",
             text);
         update["$unset"] = new BsonDocument("note", "");
         string two = DocumentEditorFormat.Command("orders", "updateOne", new BsonDocument("_id", 1), update);
-        Assert.Contains("      discount: -20\n    },\n    $unset: {\n      note: \"\"\n  } }\n)", two);
+        Assert.Contains("      discount: -20.0\n    },\n    $unset: {\n      note: \"\"\n  } }\n)", two);
     }
 
     [TestMethod]

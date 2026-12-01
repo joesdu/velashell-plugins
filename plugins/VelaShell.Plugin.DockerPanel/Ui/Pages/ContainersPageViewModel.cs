@@ -36,6 +36,13 @@ public sealed class ContainersPageViewModel : PageViewModel, IAsyncDisposable
 {
     private readonly List<ContainerRow> _all = [];
     private readonly StatsSampler _sampler;
+    // 每次刷新在 UI 线程上发布一份"在跑的行"的不可变快照。采样器在线程池上读它 ——
+    // 早先它直接去枚举 _all,刷新正好在改 _all 时就是一次未捕获的异常,采样循环从此再也不转。
+    private IReadOnlyList<ContainerRow> _runningSnapshot = [];
+    // 容器 id → 有没有分配 TTY(合并日志要知道每个来源该不该解多路复用帧)。TTY 是创建时定的,按 id 缓存不会过期。
+    private readonly Dictionary<string, bool> _ttyCache = [];
+    private int _detailTicket;
+    private int _sourceTicket;
 
     /// <summary>建容器页。</summary>
     public ContainersPageViewModel(DockerPanelViewModel shell) : base(shell)
@@ -48,7 +55,15 @@ public sealed class ContainersPageViewModel : PageViewModel, IAsyncDisposable
                 Filter = filter;
             }
         });
-        OpenDetailCommand = new RelayCommand(p => p is ContainerRow row ? OpenDetailAsync(row) : Task.CompletedTask);
+        // 不等加载完就让命令结束:RelayCommand 跑着的时候不接受下一次点击,
+        // 抽屉还在读 inspect 时点别的行会被静默吞掉。打开是"最后一次点击说了算"(见 OpenDetailAsync)。
+        OpenDetailCommand = new RelayCommand(p =>
+        {
+            if (p is ContainerRow row)
+            {
+                _ = OpenDetailAsync(row);
+            }
+        });
         CloseDetailCommand = new RelayCommand(_ => CloseDetail());
         ClearSelectionCommand = new RelayCommand(_ => ClearSelection());
         StartCommand = new RelayCommand(p => BatchAsync("启动", Targets(p),
@@ -374,8 +389,17 @@ public sealed class ContainersPageViewModel : PageViewModel, IAsyncDisposable
             Shell.Overview.SetStatsDisabled();
             return;
         }
-        _sampler.Start(() => [.. _all.Where(r => r.IsRunning)],
+        _sampler.Start(() => Volatile.Read(ref _runningSnapshot),
             rows => Shell.Overview.AcceptStatsSnapshot(rows), Shell.Lifetime);
+    }
+
+    /// <summary>按当前筛选与设置(「显示已停止」)重排一遍列表,不重新拉数据。</summary>
+    public void ReapplyView()
+    {
+        if (LoadedOnce)
+        {
+            ApplyView();
+        }
     }
 
     /// <summary>停止采样(断开时)。</summary>
@@ -437,9 +461,12 @@ public sealed class ContainersPageViewModel : PageViewModel, IAsyncDisposable
                     _all.Add(row);
                 }
             }
+            Volatile.Write(ref _runningSnapshot, [.. _all.Where(static r => r.IsRunning)]);
             LoadedOnce = true;
             BuildProjectFilters();
             ApplyView();
+            // 被删掉的容器不能还算在"已选 N 个"里 —— 下一步批量操作会拿着一个不存在的 id 去敲 daemon。
+            RecountSelection();
             OnPropertiesChanged(nameof(TotalCount), nameof(RunningCount), nameof(StoppedCount), nameof(ProblemCount));
             Shell.SetContainerCount(_all.Count);
             if (Detail is { } detail && _all.FirstOrDefault(r => r.Id == detail.ContainerId) is { } updated)
@@ -460,6 +487,8 @@ public sealed class ContainersPageViewModel : PageViewModel, IAsyncDisposable
         _ = ExitLogsModeAsync();
         _sampler.Stop();
         _all.Clear();
+        Volatile.Write(ref _runningSnapshot, []);
+        _ttyCache.Clear();
         View.Clear();
         LoadedOnce = false;
         SelectedCount = 0;
@@ -789,18 +818,47 @@ public sealed class ContainersPageViewModel : PageViewModel, IAsyncDisposable
     /// <summary>来源全选 / 全不选。</summary>
     public RelayCommand ToggleAllSourcesCommand => field ??= new(_ =>
     {
-        bool select = LogSources.Any(s => !s.Selected);
-        foreach (LogSourceItem item in LogSources)
+        // 已经勾满上限时这颗按钮就是"全不选" —— 否则它会卡在一个永远勾不上的状态。
+        bool select = SelectedSourceCount < LogsViewModel.MaxMergedSources
+                      && LogSources.Any(static s => s is { Selected: false, Visible: true });
+        if (!select)
         {
-            item.Selected = select;
+            foreach (LogSourceItem item in LogSources)
+            {
+                item.Selected = false;
+            }
+            return Task.CompletedTask;
+        }
+        // "全选"选到上限为止,先选过滤后看得见的那些:一次接上几十条长连接,
+        // 会把事件流、终端、统计要用的通道全吃光。
+        int room = LogsViewModel.MaxMergedSources - SelectedSourceCount;
+        foreach (LogSourceItem item in LogSources.Where(static s => s is { Selected: false, Visible: true }))
+        {
+            if (room <= 0)
+            {
+                Shell.Feedback.Status(FeedbackKind.Warning,
+                    $"合并日志最多同时接 {LogsViewModel.MaxMergedSources} 条流,只勾选了前 {LogsViewModel.MaxMergedSources} 个。");
+                break;
+            }
+            item.Selected = true;
+            room--;
         }
         return Task.CompletedTask;
     });
 
     private async Task EnterLogsModeAsync(IReadOnlyList<ContainerRow> seed)
     {
+        if (seed.Count > LogsViewModel.MaxMergedSources)
+        {
+            Shell.Feedback.Status(FeedbackKind.Warning,
+                $"合并日志最多同时接 {LogsViewModel.MaxMergedSources} 条流,先接前 {LogsViewModel.MaxMergedSources} 个。");
+            seed = [.. seed.Take(LogsViewModel.MaxMergedSources)];
+        }
         BuildLogSources(seed);
-        var logs = new LogsViewModel(Shell, SelectedSources())
+        // 起流之前先把每个来源的 TTY 问清楚:TTY 容器的日志是裸字节,拿它当多路复用帧解,
+        // 每行开头都会被吃掉 8 个字节(或者整条流被当成一个巨大的坏帧)。
+        List<LogSource> sources = await WithTtyAsync(SelectedSources()).ConfigureAwait(true);
+        var logs = new LogsViewModel(Shell, sources)
         {
             // chip 上的 × 走勾选那条路,左边面板跟着一起变。
             SourceRemover = source =>
@@ -840,8 +898,10 @@ public sealed class ContainersPageViewModel : PageViewModel, IAsyncDisposable
         int index = 0;
         foreach (ContainerRow row in _all)
         {
+            // TTY 先填缓存里的(没问过就先当 false),真正起流之前由 WithTtyAsync 补齐。
+            // 早先这里填的是"在不在跑" —— 跟 TTY 毫无关系。
             var item = new LogSourceItem(
-                new(row.Id, row.Name, row.Summary.State == "running"),
+                new(row.Id, row.Name, _ttyCache.GetValueOrDefault(row.Id)),
                 row.IsRunning ? "运行中" : row.IsPaused ? "已暂停" : row.Uptime,
                 row.Tone,
                 index++)
@@ -854,12 +914,87 @@ public sealed class ContainersPageViewModel : PageViewModel, IAsyncDisposable
         ApplyLogSourceView();
     }
 
-    private void OnLogSourceToggled()
+    private void OnLogSourceToggled(LogSourceItem item)
     {
+        if (item.Selected && SelectedSourceCount > LogsViewModel.MaxMergedSources)
+        {
+            // 超过上限的那一下不算数(取消勾选会再进来一次,走下面的普通路径)。
+            item.Selected = false;
+            Shell.Feedback.Status(FeedbackKind.Warning,
+                $"合并日志最多同时接 {LogsViewModel.MaxMergedSources} 条流 —— 先取消一个再勾这个。");
+            return;
+        }
         OnPropertiesChanged(nameof(SelectedSourceCount), nameof(MergedText));
-        // 勾选变化直接换流。清屏是有意的 —— 合并流按到达顺序排,
+        // 勾选变化换流。清屏是有意的 —— 合并流按到达顺序排,
         // 留着旧行再补新来源的 tail,拼出来的时间线是假的。
-        _ = MergedLogs?.SetSourcesAsync(SelectedSources());
+        _ = ApplySourcesDebouncedAsync();
+    }
+
+    /// <summary>
+    /// 勾选停下来 250ms 之后才换流。「全选」是逐项改勾选,
+    /// 不压一下的话勾 8 个就是连着重开 8 次流。
+    /// </summary>
+    private async Task ApplySourcesDebouncedAsync()
+    {
+        int ticket = ++_sourceTicket;
+        try
+        {
+            await Task.Delay(250, Shell.Lifetime).ConfigureAwait(true);
+            if (ticket != _sourceTicket || MergedLogs is not { } logs)
+            {
+                return;
+            }
+            List<LogSource> sources = await WithTtyAsync(SelectedSources()).ConfigureAwait(true);
+            if (ticket != _sourceTicket || !ReferenceEquals(MergedLogs, logs))
+            {
+                return;
+            }
+            await logs.SetSourcesAsync(sources).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            Shell.Feedback.ReportError("切换日志来源", ex);
+        }
+    }
+
+    /// <summary>
+    /// 给每个来源补上真实的 TTY(<c>Config.Tty</c>)。没问过的容器各 inspect 一次并缓存;
+    /// 问不到(容器刚好被删)就按非 TTY 算 —— 绝大多数容器都不分配 TTY。
+    /// </summary>
+    private async Task<List<LogSource>> WithTtyAsync(List<LogSource> sources)
+    {
+        if (Client is { } client)
+        {
+            string[] unknown = [.. sources.Select(static s => s.ContainerId).Distinct()
+                .Where(id => !_ttyCache.ContainsKey(id))];
+            if (unknown.Length > 0)
+            {
+                (string Id, bool? Tty)[] answers = await Task.WhenAll(unknown.Select(async id =>
+                {
+                    try
+                    {
+                        ContainerInspect inspect = await client.InspectContainerAsync(id, Shell.Lifetime)
+                                                               .ConfigureAwait(false);
+                        return (id, (bool?)(inspect.Config?.Tty == true));
+                    }
+                    catch (Exception)
+                    {
+                        return (id, (bool?)null);
+                    }
+                })).ConfigureAwait(true);
+                foreach ((string id, bool? tty) in answers)
+                {
+                    if (tty is { } known)
+                    {
+                        _ttyCache[id] = known;
+                    }
+                }
+            }
+        }
+        return [.. sources.Select(s => s with { Tty = _ttyCache.GetValueOrDefault(s.ContainerId) })];
     }
 
     private List<LogSource> SelectedSources()
@@ -921,7 +1056,7 @@ public sealed class ContainersPageViewModel : PageViewModel, IAsyncDisposable
     private async Task OpenDetailAtTabAsync(ContainerRow row, DetailTab tab)
     {
         await OpenDetailAsync(row).ConfigureAwait(true);
-        if (Detail is { } detail)
+        if (DetailFor(row) is { } detail)
         {
             await detail.GoToTabAsync(tab).ConfigureAwait(true);
         }
@@ -931,7 +1066,7 @@ public sealed class ContainersPageViewModel : PageViewModel, IAsyncDisposable
     private async Task RowDetailActionAsync(ContainerRow row, Func<ContainerDetailViewModel, RelayCommand> pick)
     {
         await OpenDetailAsync(row).ConfigureAwait(true);
-        if (Detail is { } detail)
+        if (DetailFor(row) is { } detail)
         {
             pick(detail).Execute(null);
         }
@@ -988,25 +1123,51 @@ public sealed class ContainersPageViewModel : PageViewModel, IAsyncDisposable
     public async Task OpenDetailAtFilesAsync(ContainerRow row, string path)
     {
         await OpenDetailAsync(row).ConfigureAwait(true);
-        if (Detail is { } detail)
+        if (DetailFor(row) is { } detail)
         {
             await detail.OpenFilesAtAsync(path).ConfigureAwait(true);
         }
     }
 
+    /// <summary>
+    /// 打开某一行的详情。最后一次点击说了算:上一个抽屉还在读 inspect 时点了别的行,
+    /// 那个抽屉直接让位(释放时它自己的加载会被取消),而不是把这次点击吞掉。
+    /// </summary>
     private async Task OpenDetailAsync(ContainerRow row)
     {
+        int ticket = ++_detailTicket;
         if (Detail is { } existing && existing.ContainerId == row.Id)
         {
             return;
         }
         // 换容器时钉住也要让位 —— 用户明确点了另一行。
         await CloseDetail(force: true);
+        if (ticket != _detailTicket)
+        {
+            return;
+        }
         var detail = new ContainerDetailViewModel(Shell, this, row);
         Detail = detail;
         MarkCurrent(row.Id);
-        await detail.LoadAsync(Shell.Lifetime).ConfigureAwait(true);
+        try
+        {
+            await detail.LoadAsync(Shell.Lifetime).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(Detail, detail))
+            {
+                Shell.Feedback.ReportError($"读取 {row.Name} 的详情", ex);
+            }
+        }
     }
+
+    /// <summary>抽屉开着、而且开的正是这一行。</summary>
+    private ContainerDetailViewModel? DetailFor(ContainerRow row) =>
+        Detail is { } detail && detail.ContainerId == row.Id ? detail : null;
 
     /// <summary>关抽屉。钉住的抽屉只有 <paramref name="force" /> 才关得掉。</summary>
     private async Task CloseDetail(bool force = false)

@@ -282,6 +282,7 @@ public sealed class UsersTests
             Assert.IsTrue(created.IsNew);
             created.NewName = name;
             created.Password = "Init-Pass-" + Guid.NewGuid().ToString("N")[..10];
+            created.PasswordConfirm = created.Password;
             created.Roles.Rows.First(r => r.Database == "shop").Cells[0].IsChecked = true;
             Assert.IsTrue(created.CanSave, created.ValidationError);
             await Screens.PumpAsync(30);

@@ -43,10 +43,40 @@ public static class DiskMath
         ImageSummary[] unusedImages = [.. (usage.Images ?? []).Where(static i => i.Containers <= 0)];
         VolumeSummary[] unusedVolumes = [.. (usage.Volumes ?? []).Where(static v => v.UsageData is { RefCount: <= 0 })];
         return new(
-            unusedImages.Sum(static i => i.Size),
+            ReclaimableImageBytes(usage, unusedImages),
             unusedVolumes.Sum(static v => v.UsageData is { Size: > 0 } u ? u.Size : 0),
             (usage.BuildCache ?? []).Where(static c => !c.InUse).Sum(static c => c.Size),
             unusedImages.Length,
             unusedVolumes.Length);
+    }
+
+    /// <summary>
+    /// 镜像这一段的可回收字节,口径同 docker CLI(<c>system df</c> 的 RECLAIMABLE 列):
+    /// <c>LayersSize − Σ(在用镜像的 Size − SharedSize)</c>,不小于 0。
+    /// <para>
+    /// 不能把未使用镜像的 <c>Size</c> 直接相加:<c>Size</c> 含与其它镜像共享的层,
+    /// 两个基于同一个基础镜像的旧版本会把那几层算两遍,报出一个比磁盘上实际能腾出来的
+    /// 还大的数。<c>LayersSize</c> 是去重后的层总量,减掉在用镜像独占的那部分才是能删的。
+    /// </para>
+    /// <para>
+    /// 老 daemon 不报 <c>LayersSize</c> 时退回逐个相加 —— 偏大,但总比报 0 强。
+    /// </para>
+    /// </summary>
+    private static long ReclaimableImageBytes(DiskUsage usage, ImageSummary[] unusedImages)
+    {
+        if (usage.LayersSize <= 0)
+        {
+            return unusedImages.Sum(static i => i.Size);
+        }
+        long used = 0;
+        foreach (ImageSummary image in usage.Images ?? [])
+        {
+            // SharedSize 为 -1 表示 daemon 没算;CLI 同样跳过这种镜像。
+            if (image.Containers > 0 && image.Size >= 0 && image.SharedSize >= 0)
+            {
+                used += image.Size - image.SharedSize;
+            }
+        }
+        return Math.Max(0, usage.LayersSize - used);
     }
 }

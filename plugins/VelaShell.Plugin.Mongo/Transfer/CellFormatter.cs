@@ -70,18 +70,34 @@ internal static class CellFormatter
         return DateTimeOffset.FromUnixTimeMilliseconds(ms).ToLocalTime().ToString(LocalFormat, CultureInfo.InvariantCulture);
     }
 
+    /// <summary>double 能精确表示的最大整数(2^53);再大 Excel 里就变了样(9007199254740993 → …992)。</summary>
+    private const long MaxExactInteger = 1L << 53;
+
     /// <summary>
     /// 数值单元格(Excel 里写成数字而不是文本,才能求和排序)。不是数值或换算成文本时返回 <see langword="null" />。
+    /// Excel 的数字就是 double:超过 2^53 的 Int64、有效位数超过 double 的 Decimal128 写成数字会被悄悄改值,
+    /// 这些返回 <see langword="null" />,由调用方写成文本(原样的全精度)。
     /// </summary>
     public static double? Number(BsonValue? value, CellConversion conversion) => BsonKinds.Of(value) switch
     {
         BsonKind.Int32 => value!.AsInt32,
-        BsonKind.Int64 => value!.AsInt64,
+        BsonKind.Int64 when value!.AsInt64 is >= -MaxExactInteger and <= MaxExactInteger => value.AsInt64,
         BsonKind.Double when double.IsFinite(value!.AsDouble) => conversion == CellConversion.Fixed2
             ? Math.Round(value.AsDouble, 2, MidpointRounding.AwayFromZero)
             : value.AsDouble,
         BsonKind.Decimal128 when decimal.TryParse(value!.AsDecimal128.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out decimal d) =>
-            (double)(conversion == CellConversion.Fixed2 ? Math.Round(d, 2, MidpointRounding.AwayFromZero) : d),
+            ExactDouble(conversion == CellConversion.Fixed2 ? Math.Round(d, 2, MidpointRounding.AwayFromZero) : d),
         _ => null
     };
+
+    /// <summary>decimal → double,往返不变才给(<c>0.0035</c> 可以;<c>1234567890.123456789</c> 不行)。</summary>
+    private static double? ExactDouble(decimal value)
+    {
+        // 比较最短往返文本(Excel 显示的也是它):(decimal)double 会带出二进制尾数,0.0035 都对不上。
+        double converted = (double)value;
+        return decimal.TryParse(converted.ToString("R", CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out decimal back)
+               && back == value
+            ? converted
+            : null;
+    }
 }

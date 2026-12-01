@@ -22,6 +22,8 @@ internal sealed partial class QueryTabViewModel
     private string _runningText = "";
     private string? _lastRunSummary;
     private string _execState = "idle";
+    private int _probeVersion;
+    private int _explainVersion;
 
     /// <summary>正在运行。</summary>
     public bool IsRunning
@@ -156,6 +158,9 @@ internal sealed partial class QueryTabViewModel
         int position = 0;
         string state = "ok";
         IsRunning = true;
+        // 新的一跑:上一跑后台补的计划摘要、还没回来的 explain 都作废(回来了也不许盖掉这一跑的)。
+        _probeVersion++;
+        _explainVersion++;
         try
         {
             for (int i = 0; i < targets.Count; i++)
@@ -332,11 +337,13 @@ internal sealed partial class QueryTabViewModel
     /// </summary>
     private async Task ProbePlanAsync(ShellCommand command, string database)
     {
+        int version = ++_probeVersion;
         try
         {
             var options = new ShellRunOptions { MaxTimeMs = 5000 };
             ShellResult result = await Task.Run(() => _executor.ExplainAsync(command, database, "executionStats", options, null)).ConfigureAwait(true);
-            if (result.Explain is not { } explain)
+            // 回来晚了:这期间又跑过一次(或手动看过执行计划),状态条上该是那一次的摘要。
+            if (version != _probeVersion || result.Explain is not { } explain)
             {
                 return;
             }
@@ -391,9 +398,17 @@ internal sealed partial class QueryTabViewModel
         // (那本来就跑过了,不额外花服务器的时间),而候选计划列表的 works / score 只有它给得出来。
         string verbosity = Explain.Verbosity == "executionStats" ? "allPlansExecution" : Explain.Verbosity;
         var options = new ShellRunOptions { MaxTimeMs = _maxTimeMs };
+        int version = ++_explainVersion;
+        // 手动看执行计划:后台的计划摘要回来了也别盖掉这一份。
+        _probeVersion++;
         try
         {
             ShellResult result = await Task.Run(() => _executor.ExplainAsync(command, database, verbosity, options, null)).ConfigureAwait(true);
+            if (version != _explainVersion)
+            {
+                // 连按两次 F6、或中途又跑了一次:页签上已经是更新的那一份。
+                return;
+            }
             if (result.Explain is { } explain)
             {
                 ShowExplain(explain);
@@ -403,6 +418,10 @@ internal sealed partial class QueryTabViewModel
         }
         catch (Exception ex) when (ex is MongoException or TimeoutException or ShellExecutionException)
         {
+            if (version != _explainVersion)
+            {
+                return;
+            }
             string message = ex is ShellExecutionException ? ex.Message : MongoConnector.Describe(ex);
             Explain.Fail(message);
             Messages.Messages.Add(new QueryMessage(DateTime.Now, QueryMessageKind.Error, message, OneLine(command.Statement.Text), null));

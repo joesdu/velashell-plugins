@@ -32,6 +32,7 @@ internal sealed class TransferWizardViewModel : XferWizardViewModel
     private DispatcherTimer? _ticker;
     private Stopwatch? _watch;
     private bool _objectsLoaded;
+    private bool _closed;
     private string _objectsFor = "";
 
     /// <summary>构造。</summary>
@@ -426,6 +427,12 @@ internal sealed class TransferWizardViewModel : XferWizardViewModel
         try
         {
             MongoConnection connection = await MongoConnection.ConnectAsync(uri, CancellationToken.None).ConfigureAwait(true);
+            if (_closed)
+            {
+                // 连着的时候向导已经关了:没人会再释放它,这里就放掉。
+                await connection.DisposeAsync().ConfigureAwait(true);
+                return;
+            }
             var target = new TransferTarget(MongoConnection.RedactUri(uri), connection, owned: true);
             _selectedSession = null;
             RaisePropertyChanged(nameof(SelectedSession));
@@ -474,25 +481,52 @@ internal sealed class TransferWizardViewModel : XferWizardViewModel
             var previous = Objects.ToDictionary(static o => $"{o.Kind}:{o.Name}", StringComparer.Ordinal);
             Objects.Clear();
             IEnumerable<CollectionInfo> plain = all.Where(c => c.Kind != CollectionKind.System && !bucketCollections.Contains(c.Name));
-            foreach (CollectionInfo info in plain.OrderBy(static c => c.Kind == CollectionKind.View ? 1 : 0))
+            MongoConnection source = Workspace.Connection;
+            // 每个对象一到三次往返:限 6 路并发(与对象列表同一个数),全部到齐再按原顺序挂上去。
+            using var gate = new SemaphoreSlim(6);
+            async Task<T> Gated<T>(Func<Task<T>> work)
             {
+                await gate.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    return await work().ConfigureAwait(false);
+                }
+                finally
+                {
+                    _ = gate.Release();
+                }
+            }
+            List<CollectionInfo> infos = [.. plain.OrderBy(static c => c.Kind == CollectionKind.View ? 1 : 0)];
+            Task<long>[] totals = [.. infos.Select(info => info.Kind == CollectionKind.View
+                ? Task.FromResult(0L)
+                : Gated(async () => await source.EstimatedCountAsync(Database, info.Name).ConfigureAwait(false) ?? 0))];
+            Task<(long Files, long Chunks, long Bytes)>[] bucketStats = [.. buckets.Select(bucket => Gated(async () =>
+            (
+                await source.EstimatedCountAsync(Database, bucket.FilesCollection).ConfigureAwait(false) ?? 0,
+                await source.EstimatedCountAsync(Database, bucket.ChunksCollection).ConfigureAwait(false) ?? 0,
+                (await source.GetStatsAsync(Database, bucket.ChunksCollection).ConfigureAwait(false)).Size
+            )))];
+            await Task.WhenAll([.. totals.Cast<Task>(), .. bucketStats]).ConfigureAwait(true);
+            for (int i = 0; i < infos.Count; i++)
+            {
+                CollectionInfo info = infos[i];
                 XferObjectKind kind = info.Kind == CollectionKind.View ? XferObjectKind.View : XferObjectKind.Collection;
                 var row = new TransferObjectRow(info.Name, kind, info, _actions, Loc, OnObjectsChanged);
                 Apply(row, existing.Contains(info.Name), previous);
                 if (kind == XferObjectKind.Collection)
                 {
-                    row.Total = await Workspace.Connection.EstimatedCountAsync(Database, info.Name).ConfigureAwait(true) ?? 0;
+                    row.Total = await totals[i].ConfigureAwait(true);
                 }
                 Objects.Add(row);
             }
-            foreach (GridFsBucketInfo bucket in buckets)
+            for (int i = 0; i < buckets.Count; i++)
             {
+                GridFsBucketInfo bucket = buckets[i];
                 var row = new TransferObjectRow(bucket.Name, XferObjectKind.Bucket, null, _actions, Loc, OnObjectsChanged);
                 Apply(row, existing.Contains(bucket.FilesCollection) || existing.Contains(bucket.ChunksCollection), previous);
-                long files = await Workspace.Connection.EstimatedCountAsync(Database, bucket.FilesCollection).ConfigureAwait(true) ?? 0;
-                long chunks = await Workspace.Connection.EstimatedCountAsync(Database, bucket.ChunksCollection).ConfigureAwait(true) ?? 0;
+                (long files, long chunks, long bytes) = await bucketStats[i].ConfigureAwait(true);
                 row.Files = files;
-                row.Bytes = (await Workspace.Connection.GetStatsAsync(Database, bucket.ChunksCollection).ConfigureAwait(true)).Size;
+                row.Bytes = bytes;
                 row.Total = files + chunks;
                 Objects.Add(row);
             }
@@ -677,6 +711,16 @@ internal sealed class TransferWizardViewModel : XferWizardViewModel
         };
         AddLog(Loc.Format("Xfer_LogSource", SourceName, Workspace.Connection.Endpoint, (string)_readPreference.Value), XferTone.Normal);
         AddLog(Loc.Format("Xfer_LogTarget", target.Name, targetDb), XferTone.Normal);
+        // 整批只列一次目标库的名字(复制器建了新集合会自己补进来);列不出就传 null,复制器退回逐个查。
+        ISet<string>? existingNames;
+        try
+        {
+            existingNames = await CollectionCopier.ExistingNamesAsync(target.Connection, targetDb, token).ConfigureAwait(true);
+        }
+        catch (Exception ex) when (ex is MongoException or TimeoutException)
+        {
+            existingNames = null;
+        }
         int done = 0, failed = 0;
         bool stopped = false;
         foreach (TransferObjectRow row in rows)
@@ -704,7 +748,7 @@ internal sealed class TransferWizardViewModel : XferWizardViewModel
                 XferItem item = row.ToItem();
                 XferOutcome outcome = await Task.Run(() => CollectionCopier.CopyAsync(
                     Workspace.Connection, Database, target.Connection, targetDb, item, options, _gate,
-                    row.Add, (text, tone) => AddLog(text, tone), Loc, token), token).ConfigureAwait(true);
+                    row.Add, (text, tone) => AddLog(text, tone), Loc, token, existingNames), token).ConfigureAwait(true);
                 row.Done = outcome.Copied;
                 row.State = TransferObjectState.Done;
                 done++;
@@ -783,6 +827,10 @@ internal sealed class TransferWizardViewModel : XferWizardViewModel
         if (_watch is null)
         {
             return;
+        }
+        foreach (TransferObjectRow row in Objects)
+        {
+            row.FlushProgress();
         }
         long copied = Objects.Where(static o => o.IsChecked && o.ActionValue != XferAction.Skip).Sum(static o => o.Done);
         TimeSpan now = _watch.Elapsed;
@@ -879,8 +927,12 @@ internal sealed class TransferWizardViewModel : XferWizardViewModel
     };
 
     /// <inheritdoc />
+    protected override void OnReopened() => _closed = false;
+
+    /// <inheritdoc />
     internal override void OnClosed()
     {
+        _closed = true;
         // 手填连接串开的目标连接:向导关掉且没有任务在跑时就释放(跑着的话等跑完、对话框再关时释放)。
         if (!IsRunning && _target is { Owned: true } owned)
         {

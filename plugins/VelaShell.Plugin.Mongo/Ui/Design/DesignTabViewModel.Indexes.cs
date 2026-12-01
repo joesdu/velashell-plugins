@@ -152,14 +152,6 @@ internal sealed partial class DesignTabViewModel
             _indexStats = stats;
             Dictionary<string, (long Ops, DateTime Since)> usage = await LoadIndexUsageAsync().ConfigureAwait(true);
             Dictionary<string, double> progress = await LoadBuildProgressAsync().ConfigureAwait(true);
-            var multiKey = new HashSet<string>(StringComparer.Ordinal);
-            foreach ((BsonDocument spec, bool building) in specs)
-            {
-                if (!building && await IsMultiKeyAsync(spec).ConfigureAwait(true))
-                {
-                    _ = multiKey.Add(spec.GetValue("name", "").ToString()!);
-                }
-            }
 
             DateTime now = Now();
             long maxOps = usage.Count == 0 ? 0 : usage.Values.Max(static u => u.Ops);
@@ -170,7 +162,8 @@ internal sealed partial class DesignTabViewModel
                 bool hasUsage = usage.TryGetValue(name, out (long Ops, DateTime Since) u);
                 bool unused = hasUsage && u.Ops == 0 && name != "_id_" && !building
                               && (now - u.Since).TotalDays >= IndexAdvisor.UnusedWindowDays;
-                IndexForm form = IndexAdvisor.ShapeOf(spec, multiKey.Contains(name));
+                // 多键要靠逐个 explain 才知道:先按"不是多键"出表,下面再并发补上。
+                IndexForm form = IndexAdvisor.ShapeOf(spec, false);
                 long size = stats.IndexSizes.GetValueOrDefault(name);
                 var row = new IndexRow
                 {
@@ -185,7 +178,6 @@ internal sealed partial class DesignTabViewModel
                     Ops = hasUsage ? u.Ops : null,
                     UsageRatio = hasUsage && maxOps > 0 ? (double)u.Ops / maxOps : 0,
                     Since = hasUsage ? u.Since : null,
-                    MultiKey = multiKey.Contains(name),
                     IsUnused = unused,
                     IsBuilding = building || progress.ContainsKey(name)
                 };
@@ -215,7 +207,7 @@ internal sealed partial class DesignTabViewModel
             {
                 StartBuildPoll();
             }
-            await LoadAdviceAsync(rows).ConfigureAwait(true);
+            await Task.WhenAll(FillMultiKeyAsync(rows), LoadAdviceAsync(rows)).ConfigureAwait(true);
         }
         catch (Exception ex) when (IsExpected(ex))
         {
@@ -345,6 +337,33 @@ internal sealed partial class DesignTabViewModel
     /// 多键:键模式看不出来,要看执行计划。用 <c>hint</c> 指定这个索引做一次 <c>queryPlanner</c> 级的 explain
     /// (不执行查询),读 IXSCAN 阶段的 <c>isMultiKey</c>。文本 / 隐藏 / 通配符索引不能这样 hint,跳过。
     /// </summary>
+    /// <summary>
+    /// 表格出来之后再补"多键":每个索引一次 explain,限 4 路并发(几十个索引串着探,整张表要等好几秒才出来)。
+    /// 探出来是多键的那一行就地改类型列。
+    /// </summary>
+    private async Task FillMultiKeyAsync(IReadOnlyList<IndexRow> rows)
+    {
+        using var gate = new SemaphoreSlim(4);
+        await Task.WhenAll(rows.Where(static r => !r.IsBuilding).Select(async row =>
+        {
+            await gate.WaitAsync(Lifetime).ConfigureAwait(true);
+            try
+            {
+                if (_disposed || !await IsMultiKeyAsync(row.Spec).ConfigureAwait(true))
+                {
+                    return;
+                }
+                row.MultiKey = true;
+                row.Form = IndexAdvisor.ShapeOf(row.Spec, true);
+                row.TypeText = FormText(row.Form);
+            }
+            finally
+            {
+                _ = gate.Release();
+            }
+        })).ConfigureAwait(true);
+    }
+
     private async Task<bool> IsMultiKeyAsync(BsonDocument spec)
     {
         IndexForm form = IndexAdvisor.ShapeOf(spec);
@@ -438,7 +457,9 @@ internal sealed partial class DesignTabViewModel
             .Select(static r => new AdvisorIndex(r.Name, r.Key, r.Spec, r.Ops, r.Since, r.Size))
             .ToList();
         IReadOnlyList<AdvisorQueryGroup> groups = IndexAdvisor.GroupSlowQueries(profile);
-        IReadOnlyList<AdvisorSuggestion> suggestions = IndexAdvisor.Advise(groups, usages, Now());
+        // 分片键的支撑索引永远不该被建议删掉;拿不到(非分片、无权限)时它返回 null,按非分片处理。
+        BsonDocument? shardKey = await Workspace.Connection.GetShardKeyAsync(Database, CollectionName, Lifetime).ConfigureAwait(true);
+        IReadOnlyList<AdvisorSuggestion> suggestions = IndexAdvisor.Advise(groups, usages, Now(), shardKey);
 
         Advice.Clear();
         foreach (AdvisorSuggestion suggestion in suggestions)

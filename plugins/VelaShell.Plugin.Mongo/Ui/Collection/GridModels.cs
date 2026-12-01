@@ -102,6 +102,15 @@ internal sealed class CollectionColumn : ObservableObject
     public string SortIcon => SortDirection > 0 ? "Mongo.arrow-up" : "Mongo.arrow-down";
 }
 
+/// <summary>网格里建控件的列区间(含两端,下标对应 <c>GridColumns</c>);<see cref="All" /> = 不做水平虚拟化。</summary>
+/// <param name="First">第一列。</param>
+/// <param name="Last">最后一列。</param>
+internal readonly record struct CellWindow(int First, int Last)
+{
+    /// <summary>全部列(没有视图量视口时,例如单测)。</summary>
+    public static CellWindow All { get; } = new(0, int.MaxValue);
+}
+
 /// <summary>
 /// 网格的一行。单元格按需生成(虚拟化只给可见的几十行建容器,大页里绝大多数行的单元格从来不会被算出来)。
 /// </summary>
@@ -217,6 +226,77 @@ internal sealed class CollectionRow : ObservableObject
     /// <summary>单元格。</summary>
     public IReadOnlyList<CollectionCell> Cells => _cells ??= BuildCells();
 
+    /// <summary>
+    /// 网格里真正建控件的那几格:水平视口(加一点余量)里的列(<see cref="CollectionTabViewModel.CellWindow" />)。
+    /// 一行几十列时,每个可见行都给全部列建一套单元格控件,横向滚动、纵向滚动(容器回收换数据)都要整行重建;
+    /// 视口外的列用 <see cref="LeadWidth" /> / <see cref="TrailWidth" /> 两段空白占位,行宽与列头保持一致。
+    /// </summary>
+    public IReadOnlyList<CollectionCell> VisibleCells
+    {
+        get
+        {
+            IReadOnlyList<CollectionCell> cells = Cells;
+            (int first, int last) = WindowRange(cells.Count);
+            if (first == 0 && last == cells.Count - 1)
+            {
+                return cells;
+            }
+            if (last < first)
+            {
+                return [];
+            }
+            var visible = new List<CollectionCell>(last - first + 1);
+            for (int i = first; i <= last; i++)
+            {
+                visible.Add(cells[i]);
+            }
+            return visible;
+        }
+    }
+
+    /// <summary>视口左边那些没建控件的列的总宽。</summary>
+    public double LeadWidth
+    {
+        get
+        {
+            IReadOnlyList<CollectionColumn> columns = Drill?.Columns ?? Owner.Columns;
+            (int first, _) = WindowRange(columns.Count);
+            double width = 0;
+            for (int i = 0; i < first && i < columns.Count; i++)
+            {
+                width += columns[i].Width;
+            }
+            return width;
+        }
+    }
+
+    /// <summary>视口右边那些没建控件的列的总宽。</summary>
+    public double TrailWidth
+    {
+        get
+        {
+            IReadOnlyList<CollectionColumn> columns = Drill?.Columns ?? Owner.Columns;
+            (int first, int last) = WindowRange(columns.Count);
+            double width = 0;
+            for (int i = Math.Max(last + 1, first); i < columns.Count; i++)
+            {
+                width += columns[i].Width;
+            }
+            return width;
+        }
+    }
+
+    /// <summary>水平视口变了(或列宽变了):重新取可见的单元格与两段占位。</summary>
+    internal void RefreshWindow() => RaisePropertiesChanged(nameof(VisibleCells), nameof(LeadWidth), nameof(TrailWidth));
+
+    private (int First, int Last) WindowRange(int count)
+    {
+        CellWindow window = Owner.CellWindow;
+        int first = Math.Clamp(window.First, 0, count);
+        int last = Math.Min(window.Last, count - 1);
+        return (first, last);
+    }
+
     /// <summary>暂存区变了之后重算这一行(只对已经生成过单元格的行做实事)。</summary>
     public void Recompute()
     {
@@ -239,7 +319,7 @@ internal sealed class CollectionRow : ObservableObject
         if (_cells is not null)
         {
             _cells = null;
-            RaisePropertyChanged(nameof(Cells));
+            RaisePropertiesChanged(nameof(Cells), nameof(VisibleCells));
         }
         RaisePropertiesChanged(nameof(Document), nameof(State), nameof(IsModified), nameof(IsAdded), nameof(IsDeleted),
             nameof(HasStateIcon), nameof(StateIcon), nameof(StateIconToken));
@@ -444,9 +524,13 @@ internal sealed class InlineValueEditor : ObservableObject
     public InlineValueEditor(string text, BsonKind kind, IReadOnlyList<string> choices)
     {
         _text = text;
+        InitialText = text;
         Kind = kind;
         Choices = choices;
     }
+
+    /// <summary>打开编辑器时的文本(原样提交时据此认出"没改",不再解析一遍)。</summary>
+    public string InitialText { get; }
 
     /// <summary>编辑中的文本。</summary>
     public string Text

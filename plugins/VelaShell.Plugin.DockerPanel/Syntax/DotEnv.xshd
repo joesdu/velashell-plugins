@@ -14,9 +14,10 @@
 
   <RuleSet ignoreCase="true">
 
-    <!-- 三种注释风格都要认:# 是 unix 配置主流,; 是经典 ini,// 偶见于 toml 邻近格式。 -->
-    <Span color="Comment" begin="#" />
-    <Span color="Comment" begin=";" />
+    <!-- 注释只有 #,而且只在行首或空白之后才算(compose 的 .env 解析器就是这么认的):
+         PASSWORD=abc#123 里的 # 是值的一部分。; 在 .env 里不是注释 —— 把它染成注释,
+         DSN=host;port=5432 这种值看起来就像被截断了。 -->
+    <Span color="Comment" begin="(?&lt;=^|\s)#" />
 
     <!-- 段落头 [section] / [[array]] -->
     <Rule color="Section">

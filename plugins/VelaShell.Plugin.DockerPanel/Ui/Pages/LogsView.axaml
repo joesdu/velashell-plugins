@@ -99,7 +99,7 @@
           </StackPanel>
         </ToggleButton>
         <ToggleButton Grid.Column="6" Theme="{StaticResource DockerChipToggle}" Margin="6,0,0,0"
-                      ToolTip.Tip="只留 WARN / ERROR 那些行" IsChecked="{Binding ErrorsOnly}">
+                      ToolTip.Tip="只看标准错误(stderr)输出的行 —— 其余行仍在缓冲里,关掉就回来" IsChecked="{Binding ErrorsOnly}">
           <StackPanel Orientation="Horizontal" Spacing="6">
             <ui:Glyph Key="Icon.triangle-alert" Size="12" Brush="{Binding $parent[ToggleButton].Foreground}" />
             <TextBlock Text="仅错误" FontSize="{DynamicResource VelaFontSize11}" VerticalAlignment="Center"
@@ -210,14 +210,8 @@
                    前三列都是定宽的,眼睛才能沿着一条竖线往下扫;
                    关掉的那一列(时间戳、非合并流时的来源)整格收成 0 ——
                    440px 的抽屉里,一条空着的 88px 左边栏就是三分之一的正文。 -->
-              <Grid ColumnDefinitions="Auto,Auto,Auto,*" Margin="12,0" MinHeight="18">
-                <Grid.Background>
-                  <Binding Path="Matched">
-                    <Binding.Converter>
-                      <ui:MatchBackgroundConverter />
-                    </Binding.Converter>
-                  </Binding>
-                </Grid.Background>
+              <Grid ColumnDefinitions="Auto,Auto,Auto,*" Margin="12,0" MinHeight="18"
+                    Background="{Binding Matched, Converter={x:Static ui:Converters.MatchBackground}}">
                 <TextBlock Grid.Column="0" Text="{Binding Timestamp}" Width="76" Margin="0,0,10,0"
                            IsVisible="{Binding $parent[ItemsControl].((pages:LogsViewModel)DataContext).Timestamps}"
                            FontFamily="{DynamicResource VelaUiMonoFont}" FontSize="{DynamicResource VelaFontSize10}"
@@ -239,15 +233,8 @@
                 <SelectableTextBlock Grid.Column="3" Text="{Binding Text}"
                                      FontFamily="{DynamicResource VelaUiMonoFont}"
                                      FontSize="{DynamicResource VelaFontSize11}" VerticalAlignment="Top"
-                                     TextWrapping="{Binding $parent[ItemsControl].((pages:LogsViewModel)DataContext).Wrap, Converter={x:Static ui:Converters.WrapMode}}">
-                  <SelectableTextBlock.Foreground>
-                    <Binding Path="IsError">
-                      <Binding.Converter>
-                        <ui:LogLineForegroundConverter />
-                      </Binding.Converter>
-                    </Binding>
-                  </SelectableTextBlock.Foreground>
-                </SelectableTextBlock>
+                                     Foreground="{Binding IsError, Converter={x:Static ui:Converters.LogLineForeground}}"
+                                     TextWrapping="{Binding $parent[ItemsControl].((pages:LogsViewModel)DataContext).Wrap, Converter={x:Static ui:Converters.WrapMode}}" />
               </Grid>
             </DataTemplate>
           </ItemsControl.ItemTemplate>

@@ -54,6 +54,9 @@ internal sealed partial class DesignTabViewModel
     private List<BsonValue> _precheckIds = [];
     private long _passCount;
     private long _failCount = -1;
+
+    /// <summary><see cref="_failCount" /> 是按哪一版规则判出来的(与 <c>_ruleValidator</c> 不是同一个对象就是过期的)。</summary>
+    private BsonDocument? _precheckedValidator;
     private DispatcherTimer? _tryTimer;
     private DispatcherTimer? _ruleTimer;
     private int _tryVersion;
@@ -151,7 +154,13 @@ internal sealed partial class DesignTabViewModel
     public bool IsPrechecking
     {
         get;
-        private set => SetProperty(ref field, value);
+        private set
+        {
+            if (SetProperty(ref field, value))
+            {
+                ApplyRuleCommand.RaiseCanExecuteChanged();
+            }
+        }
     }
 
     /// <summary>预检抽了多少份(<c>抽样 1,000</c>)。</summary>
@@ -322,9 +331,8 @@ internal sealed partial class DesignTabViewModel
             RuleLevel = _appliedLevel;
             RuleAction = _appliedAction;
         });
-        ApplyRuleCommand = new(() => _ruleValidator is null
-            ? Task.CompletedTask
-            : ApplyValidatorAsync(_ruleValidator, RuleLevel, RuleAction, _failCount), () => RuleSyntaxOk);
+        // 预检进行中不让点:那时的份数还属于上一版规则。
+        ApplyRuleCommand = new(ApplyRuleAsync, () => RuleSyntaxOk && !IsPrechecking);
         RefreshPrecheckCommand = new(() => RunPrecheckAsync(resample: true));
         OpenFailureCommand = new(row => Workspace.OpenCollection(Database, CollectionName, row.Filter));
         FailureReasons.CollectionChanged += (_, _) => RaisePropertyChanged(nameof(HasFailureReasons));
@@ -482,6 +490,7 @@ internal sealed partial class DesignTabViewModel
             if (_precheckIds.Count == 0)
             {
                 SetPrecheck(0, 0, []);
+                _precheckedValidator = validator;
                 return;
             }
             List<BsonDocument> failing = [];
@@ -501,6 +510,7 @@ internal sealed partial class DesignTabViewModel
                 return;
             }
             SetPrecheck(_precheckIds.Count - failing.Count, failing.Count, GroupFailures(validator, failing));
+            _precheckedValidator = validator;
         }
         catch (Exception ex) when (IsExpected(ex))
         {
@@ -574,7 +584,10 @@ internal sealed partial class DesignTabViewModel
                     List<BsonValue> ids = groups[k];
                     BsonValue first = ids[0];
                     string example = first.IsObjectId ? BsonText.Shorten(first.AsObjectId.ToString()) : BsonText.Inline(first);
-                    BsonDocument filter = ids.Count <= 200
+                    // 200 份以内按 _id 精确列出这一组;再多筛选框里放不下,退成"全部不符合规则的文档" ——
+                    // 那就不再是这一组了,链接文字与悬停说明要照实写。
+                    bool exact = ids.Count <= 200;
+                    BsonDocument filter = exact
                         ? new BsonDocument("_id", new BsonDocument("$in", new BsonArray(ids)))
                         : new BsonDocument("$nor", new BsonArray { validator });
                     return new FailureReasonRow
@@ -585,7 +598,9 @@ internal sealed partial class DesignTabViewModel
                         Count = ids.Count,
                         CountText = Loc.Format("Design_Copies", BsonText.Grouped(ids.Count)),
                         Example = Loc.Format("Design_Example", example),
-                        Filter = BsonText.Literal(filter)
+                        Filter = BsonText.Literal(filter),
+                        ViewText = Loc[exact ? "Design_ViewInGrid" : "Design_ViewAllInGrid"],
+                        ViewTip = exact ? null : Loc["Design_ViewAllInGridTip"]
                     };
                 })
         ];
@@ -825,7 +840,12 @@ internal sealed partial class DesignTabViewModel
     /// 应用一条验证规则(<c>collMod</c>)。写护栏 → 确认(写清 level / action 与已知的不符合份数)→
     /// 先把旧规则存进历史 → collMod → 重探集合信息、重置编辑器、重新预检。
     /// </summary>
-    internal async Task ApplyValidatorAsync(BsonDocument validator, string level, string action, long knownFailures)
+    /// <param name="validator">规则。</param>
+    /// <param name="level">validationLevel。</param>
+    /// <param name="action">validationAction。</param>
+    /// <param name="knownFailures">已知不符合的份数;负数 = 不知道(预检没跑完 / 失败)。</param>
+    /// <param name="sampledOf">份数是从多少份抽样里数出来的;<see langword="null" /> = 全集合计数。</param>
+    internal async Task ApplyValidatorAsync(BsonDocument validator, string level, string action, long knownFailures, int? sampledOf = null)
     {
         if (!CanValidate)
         {
@@ -843,16 +863,18 @@ internal sealed partial class DesignTabViewModel
         };
         if (knownFailures > 0)
         {
-            facts.Add(new(Loc["Design_PrecheckFailures"], BsonText.Grouped(knownFailures)));
+            facts.Add(new(Loc["Design_PrecheckFailures"], sampledOf is { } n
+                ? $"{BsonText.Grouped(knownFailures)} / {BsonText.Grouped(n)}"
+                : BsonText.Grouped(knownFailures)));
         }
         bool confirmed = await Workspace.ConfirmAsync(new()
         {
             Title = Loc["Design_ApplyTitle"],
-            Message = Loc.Format("Design_ApplyBody", Namespace, level, action)
-                      + (knownFailures > 0 ? " " + Loc.Format(action == "error" ? "Design_ApplyRejects" : "Design_ApplyWarns", BsonText.Grouped(knownFailures)) : ""),
+            Message = Loc.Format("Design_ApplyBody", Namespace, level, action) + ApplyConsequence(level, action, knownFailures, sampledOf),
             ConfirmLabel = Loc["Design_ApplyRule"],
             IconKey = "Mongo.shield-check",
-            Danger = action == "error" && level != "off" && knownFailures > 0,
+            // 只有 strict + 拒绝 才真会把对现有不合规文档的更新挡回去;moderate 不校验它们,warn 只记日志。
+            Danger = IsRejecting(action) && level == "strict" && knownFailures > 0,
             Facts = facts,
             TypeToConfirm = Workspace.Guard.ConfirmWrites ? CollectionName : null
         }).ConfigureAwait(true);
@@ -880,6 +902,60 @@ internal sealed partial class DesignTabViewModel
         {
             Fail(ex);
         }
+    }
+
+    /// <summary>validationAction 是不是会拒绝写入(<c>error</c>,以及 8.1 起的 <c>errorAndLog</c> 一类)。</summary>
+    internal static bool IsRejecting(string action) => action.StartsWith("error", StringComparison.Ordinal);
+
+    /// <summary>
+    /// 确认框里"现有文档"那一句:份数(抽样的写明是抽样的几分之几)+ 按 level / action 的真实后果 ——
+    /// moderate 不校验对本就不合规文档的更新,warn 只记日志,off 什么都不管。
+    /// </summary>
+    internal string ApplyConsequence(string level, string action, long knownFailures, int? sampledOf)
+    {
+        if (knownFailures < 0)
+        {
+            return " " + Loc["Design_ApplyUnknown"];
+        }
+        if (knownFailures == 0)
+        {
+            return "";
+        }
+        string count = sampledOf is { } n
+            ? Loc.Format("Design_ApplyFailSampled", BsonText.Grouped(knownFailures), BsonText.Grouped(n))
+            : Loc.Format("Design_ApplyFailCount", BsonText.Grouped(knownFailures));
+        string consequence = level switch
+        {
+            "off" => Loc["Design_ApplyConseqOff"],
+            "moderate" => Loc["Design_ApplyConseqModerate"],
+            _ => Loc[IsRejecting(action) ? "Design_ApplyConseqReject" : "Design_ApplyConseqWarn"]
+        };
+        return $" {count} {consequence}";
+    }
+
+    /// <summary>
+    /// 「应用」:预检的份数必须对应编辑器里这一版规则。规则刚改过、预检还没跟上时先补一次预检再弹确认框 ——
+    /// 否则框里可能写着 0 份不符合、也不标红,而实际上新规则会挡掉一批文档。
+    /// </summary>
+    private async Task ApplyRuleAsync()
+    {
+        if (_ruleValidator is not { } validator)
+        {
+            return;
+        }
+        if (!ReferenceEquals(_precheckedValidator, validator))
+        {
+            _ruleTimer?.Stop();
+            await RunPrecheckAsync(resample: false).ConfigureAwait(true);
+        }
+        if (!ReferenceEquals(validator, _ruleValidator))
+        {
+            // 等预检的时候规则又改了:不按旧的那一版应用。
+            return;
+        }
+        bool known = ReferenceEquals(_precheckedValidator, validator);
+        await ApplyValidatorAsync(validator, RuleLevel, RuleAction, known ? _failCount : -1,
+            known ? _precheckIds.Count : null).ConfigureAwait(true);
     }
 
     /// <summary>把当前生效的规则存进历史(最多 20 版)。</summary>

@@ -256,8 +256,17 @@ internal sealed class GridFsTransfer
     /// <summary>种类。</summary>
     public required GridFsTransferKind Kind { get; init; }
 
-    /// <summary>本地路径(上传的源 / 下载的目标)。</summary>
-    public required string LocalPath { get; init; }
+    /// <summary>本地路径(上传的源 / 下载的目标;下载落盘时若要避让同名文件会改成实际写到的那个)。</summary>
+    public required string LocalPath { get; set; }
+
+    /// <summary>
+    /// 下载:目标已有同名文件时另起 <c>name (2).ext</c>,不覆盖。多项下载到文件夹时为 <see langword="true" />;
+    /// 单个文件走另存为对话框(用户已确认过覆盖)、外部打开写临时目录,都是 <see langword="false" />。
+    /// </summary>
+    public bool KeepExisting { get; init; }
+
+    /// <summary>下载中写的临时文件(写完再挪成 <see cref="LocalPath" />;失败、取消只删它)。</summary>
+    public string? PartPath { get; set; }
 
     /// <summary>GridFS 文件名(上传的目标 / 下载的源)。</summary>
     public required string Filename { get; init; }

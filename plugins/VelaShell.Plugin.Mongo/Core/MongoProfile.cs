@@ -33,14 +33,31 @@ internal sealed class MongoProfile
     /// <summary>用户名;空 = 匿名。</summary>
     public string Username { get; set; } = "";
 
-    /// <summary>其余设置(键见 <see cref="MongoSettings" />)。</summary>
-    public Dictionary<string, string> Settings { get; set; } = [with(StringComparer.Ordinal)];
+    /// <summary>
+    /// 其余设置(键见 <see cref="MongoSettings" />)。**改值走 <see cref="Set" />**:<see cref="Parsed" /> 有缓存,
+    /// 只在 <see cref="Set" /> 与整体替换时失效。
+    /// </summary>
+    public Dictionary<string, string> Settings
+    {
+        get => _settings;
+        set
+        {
+            _settings = value;
+            _parsed = null;
+        }
+    }
+
+    private Dictionary<string, string> _settings = [with(StringComparer.Ordinal)];
+    private MongoSettings? _parsed;
 
     /// <summary>最近一次连上的时间(对象树按它排,常用的在上面)。</summary>
     public DateTimeOffset? LastConnectedAt { get; set; }
 
-    /// <summary>解析好的设置。</summary>
-    public MongoSettings Parsed => MongoSettings.From(ToRequest(""));
+    /// <summary>
+    /// 解析好的设置(惰性缓存:对象树每画一行都要读 <see cref="Environment" />,每次都拷一份字典重新解析太浪费)。
+    /// 只依赖 <see cref="Settings" />,所以只在 <see cref="Set" /> 与替换 <see cref="Settings" /> 时失效。
+    /// </summary>
+    public MongoSettings Parsed => _parsed ??= MongoSettings.From(ToRequest(""));
 
     /// <summary>环境标记(对象树上的色点、生产连接默认只读)。</summary>
     public MongoEnvironment Environment => Parsed.Environment;
@@ -85,6 +102,7 @@ internal sealed class MongoProfile
     /// <param name="value">值。</param>
     public void Set(string key, string? value)
     {
+        _parsed = null;
         if (string.IsNullOrEmpty(value))
         {
             _ = Settings.Remove(key);
@@ -105,6 +123,15 @@ internal sealed class MongoProfileStore(IPluginContext context)
 {
     private const string ProfilesKey = "connections";
 
+    /// <summary>
+    /// 每个存储一把锁(按存储实例取,同一插件里 new 了几个 store 也是同一把)。
+    /// 保存 / 删除都是"读整表 → 改一条 → 写整表":连上时回写 <see cref="MongoProfile.LastConnectedAt" /> 与对话框里点保存撞在一起,
+    /// 后写的那个会拿着旧表把先写的改动盖掉。
+    /// </summary>
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IPluginStorage, SemaphoreSlim> Locks = [];
+
+    private SemaphoreSlim Gate => Locks.GetValue(context.Storage, static _ => new SemaphoreSlim(1, 1));
+
     private static string SecretName(string id) => $"password:{id}";
 
     /// <summary>全部已保存的连接。</summary>
@@ -124,17 +151,26 @@ internal sealed class MongoProfileStore(IPluginContext context)
     public async Task SaveAsync(MongoProfile profile, string? password, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(profile);
-        List<MongoProfile> list = [.. await LoadAsync(cancellationToken).ConfigureAwait(false)];
-        int index = list.FindIndex(p => p.Id == profile.Id);
-        if (index >= 0)
+        MongoProfile copy = profile.Clone();
+        await Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            list[index] = profile.Clone();
+            List<MongoProfile> list = [.. await LoadAsync(cancellationToken).ConfigureAwait(false)];
+            int index = list.FindIndex(p => p.Id == copy.Id);
+            if (index >= 0)
+            {
+                list[index] = copy;
+            }
+            else
+            {
+                list.Add(copy);
+            }
+            await context.Storage.SetAsync(ProfilesKey, list, cancellationToken).ConfigureAwait(false);
         }
-        else
+        finally
         {
-            list.Add(profile.Clone());
+            _ = Gate.Release();
         }
-        await context.Storage.SetAsync(ProfilesKey, list, cancellationToken).ConfigureAwait(false);
         if (password is null)
         {
             return;
@@ -149,16 +185,54 @@ internal sealed class MongoProfileStore(IPluginContext context)
         }
     }
 
+    /// <summary>
+    /// 只回写"最近连上的时间"(在锁里按 id 改存储里那一条的这一个字段)。连上时用它,而不是拿手里那份
+    /// 可能已经过时的 <see cref="MongoProfile" /> 整条 <see cref="SaveAsync" /> —— 那会把对话框刚存的修改盖回去。
+    /// 存储里已经没有这条(连的时候被删了)时什么都不做。
+    /// </summary>
+    /// <param name="id">连接 id。</param>
+    /// <param name="at">时间。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>存储里有没有这条。</returns>
+    public async Task<bool> TouchLastConnectedAsync(string id, DateTimeOffset at, CancellationToken cancellationToken = default)
+    {
+        await Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            List<MongoProfile> list = [.. await LoadAsync(cancellationToken).ConfigureAwait(false)];
+            MongoProfile? stored = list.Find(p => p.Id == id);
+            if (stored is null)
+            {
+                return false;
+            }
+            stored.LastConnectedAt = at;
+            await context.Storage.SetAsync(ProfilesKey, list, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            _ = Gate.Release();
+        }
+    }
+
     /// <summary>删掉一条(连同口令)。</summary>
     /// <param name="id">连接 id。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>任务。</returns>
     public async Task DeleteAsync(string id, CancellationToken cancellationToken = default)
     {
-        List<MongoProfile> list = [.. await LoadAsync(cancellationToken).ConfigureAwait(false)];
-        if (list.RemoveAll(p => p.Id == id) > 0)
+        await Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            await context.Storage.SetAsync(ProfilesKey, list, cancellationToken).ConfigureAwait(false);
+            List<MongoProfile> list = [.. await LoadAsync(cancellationToken).ConfigureAwait(false)];
+            if (list.RemoveAll(p => p.Id == id) > 0)
+            {
+                await context.Storage.SetAsync(ProfilesKey, list, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _ = Gate.Release();
         }
         _ = await context.Secrets.DeleteAsync(SecretName(id), cancellationToken).ConfigureAwait(false);
     }
