@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using VelaShell.Vnc;
 using VelaShell.Vnc.Audio;
 using static VelaShell.Plugin.Vnc.Tests.ServerConnection;
@@ -207,6 +208,29 @@ public sealed class VncAudioTests
         Assert.IsGreaterThan(0L, player.Dropped);
         Assert.IsLessThanOrEqualTo(VncAudioPlayer.MaxOutstanding, blocked.Started);
         gate.SetResult();
+        Assert.IsNull(failed);
+    }
+
+    [TestMethod]
+    public async Task ThePlayerSkipsLateAudioToCatchUpAfterAStall()
+    {
+        var gate = new TaskCompletionSource();
+        var blocked = new BlockingOutput(gate.Task);
+        var clock = new StrongBox<long>(0);
+        Exception? failed = null;
+        await using var player = new VncAudioPlayer(() => blocked, e => failed = e, null, () => Interlocked.Read(ref clock.Value));
+        // Fill the device, then queue a backlog behind it while the output is stalled.
+        for (int i = 0; i < VncAudioPlayer.MaxOutstanding + 10; i++) { player.Push(new byte[VncAudioPlayer.ChunkBytes]); }
+        await Until(() => blocked.Started == VncAudioPlayer.MaxOutstanding, "the device filled");
+        _ = Interlocked.Exchange(ref clock.Value, VncAudioPlayer.StaleMs + 1);
+        gate.SetResult();
+        // At most one chunk was taken before the stall; the rest is late and skipped, not played.
+        await Until(() => player.Skipped >= 9L * VncAudioPlayer.ChunkBytes, "the backlog skipped");
+        Assert.AreEqual(0L, player.Dropped);
+        int before = blocked.Started;
+        player.Push(new byte[VncAudioPlayer.ChunkBytes]);   // fresh audio plays at once
+        await Until(() => blocked.Started > before, "fresh audio played");
+        Assert.IsLessThanOrEqualTo(VncAudioPlayer.MaxOutstanding + 2, blocked.Started);
         Assert.IsNull(failed);
     }
 
