@@ -53,7 +53,7 @@
 
   <PropertyGroup>
     <!-- Target-host package versions; the SDK intentionally does not own these pins. -->
-    <VelaAvaloniaVersion Condition="'$(VelaAvaloniaVersion)' == ''">12.2.0</VelaAvaloniaVersion>
+    <VelaAvaloniaVersion Condition="'$(VelaAvaloniaVersion)' == ''">12.2.1</VelaAvaloniaVersion>
     <VelaAvaloniaEditVersion Condition="'$(VelaAvaloniaEditVersion)' == ''">12.0.0</VelaAvaloniaEditVersion>
   </PropertyGroup>
 
