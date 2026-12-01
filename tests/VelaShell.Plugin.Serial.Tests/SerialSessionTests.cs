@@ -322,4 +322,136 @@ public sealed class SerialSessionTests
 
         Assert.AreSame(session, seen);
     }
+
+    // ── 本地回显的显示 ──────────────────────────────────────────────────────
+
+    [TestMethod]
+    public async Task Write_LfMode_EchoesANewLine_NotAStaircase()
+    {
+        // "回车发 LF" 时上线的是裸 LF;原样回显只下移不回行首,每敲一行就往右挪一截。
+        var port = new FakeSerialPort();
+        await using SerialSession session = Open(port, Config(SerialEnterMode.Lf, localEcho: true));
+
+        await session.WriteAsync("AT\r"u8.ToArray(), CancellationToken.None);
+        byte[] echoed = await ReadExactAsync(session, 4);
+
+        Assert.AreSequenceEqual("AT\r\n"u8.ToArray(), echoed);
+        Assert.AreSequenceEqual("AT\n"u8.ToArray(), port.Written);
+    }
+
+    [TestMethod]
+    public async Task Write_EchoesBackspaceAsAnErase()
+    {
+        var port = new FakeSerialPort();
+        await using SerialSession session = Open(port, Config(localEcho: true));
+
+        await session.WriteAsync("ab\x7f"u8.ToArray(), CancellationToken.None);
+        byte[] echoed = await ReadExactAsync(session, 5);
+
+        Assert.AreSequenceEqual("ab\b \b"u8.ToArray(), echoed);
+        Assert.AreSequenceEqual("ab\x7f"u8.ToArray(), port.Written, "线上照发 DEL,擦字只是显示");
+    }
+
+    // ── 发送节流 ────────────────────────────────────────────────────────────
+
+    [TestMethod]
+    public async Task PacedWrite_NeverRunsOnTheCallersThread()
+    {
+        // 只设了行间隔时,以前的第一次 Task.Delay(0) 会同步完成:整行的阻塞写跑在调用方(可能是界面线程)上。
+        var port = new ThreadRecordingPort();
+        SerialConfig config = Config() with { TxDelayPerLine = TimeSpan.FromMilliseconds(5) };
+        await using var session = SerialSession.Connect(config, new CollectingLogger(), _ => port);
+        int caller = Environment.CurrentManagedThreadId;
+
+        await session.WriteAsync("ab\r"u8.ToArray(), CancellationToken.None);
+
+        Assert.AreSequenceEqual("ab\r"u8.ToArray(), port.Inner.Written);
+        Assert.DoesNotContain(caller, port.WriterThreads);
+    }
+
+    [TestMethod]
+    public async Task Dispose_StopsAPacedWriteInProgress()
+    {
+        // 50ms/字节 × 100 字节 = 5 秒。关标签不能等它写完,也不能让关闭路径抛异常。
+        var port = new FakeSerialPort();
+        SerialSession session = Open(port, Config(delayPerByteMs: 50));
+        Task writing = session.WriteAsync(new byte[100], CancellationToken.None).AsTask();
+        await Task.Delay(200);
+
+        await session.DisposeAsync();
+        await writing.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.IsLessThan(100, port.Written.Length);
+    }
+
+    [TestMethod]
+    [DataRow("a\r\nb", 1, false, DisplayName = "CR followed by LF")]
+    [DataRow("a\r\nb", 2, true, DisplayName = "LF after CR")]
+    [DataRow("a\rb", 1, true, DisplayName = "bare CR")]
+    [DataRow("a\r", 1, true, DisplayName = "CR at the end")]
+    [DataRow("a\nb", 1, true, DisplayName = "bare LF")]
+    [DataRow("ab", 0, false, DisplayName = "text")]
+    public void EndsLine_CountsCrLfAsOneLine(string text, int index, bool expected)
+    {
+        // CR LF 只算一行:"回车发 CR LF" 时每行只等一次行间隔。
+        Assert.AreEqual(expected, SerialSession.EndsLine(Encoding.ASCII.GetBytes(text), index));
+    }
+
+    [TestMethod]
+    public void PacingWait_IsFinerThanTheSystemTimer()
+    {
+        // Task.Delay(1ms) 在 Windows 上实际约 15.6ms:十次就是 150ms 以上。上界放宽到 100ms,
+        // 只钉"不是定时器粒度",不在繁忙的 CI 上赌精确值。
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 0; i < 10; i++)
+        {
+            SerialSession.PacingWait(TimeSpan.FromMilliseconds(2), CancellationToken.None);
+        }
+        clock.Stop();
+
+        Assert.IsGreaterThanOrEqualTo(20L, clock.ElapsedMilliseconds);
+        Assert.IsLessThan(100L, clock.ElapsedMilliseconds);
+    }
+
+    [TestMethod]
+    public void PacingWait_WakesUpWhenCancelled()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        _ = Assert.ThrowsExactly<OperationCanceledException>(
+            () => SerialSession.PacingWait(TimeSpan.FromSeconds(30), cancel.Token));
+
+        Assert.IsLessThan(5000L, clock.ElapsedMilliseconds);
+    }
+
+    /// <summary>记下每次写发生在哪条线程上的端口。</summary>
+    private sealed class ThreadRecordingPort : ISerialPortHandle
+    {
+        private readonly System.Collections.Concurrent.ConcurrentBag<int> _threads = [];
+
+        public FakeSerialPort Inner { get; } = new();
+
+        public int[] WriterThreads => [.. _threads];
+
+        public string PortName => Inner.PortName;
+
+        public bool CanControlRts => Inner.CanControlRts;
+
+        public bool DtrEnable { get => Inner.DtrEnable; set => Inner.DtrEnable = value; }
+
+        public bool RtsEnable { get => Inner.RtsEnable; set => Inner.RtsEnable = value; }
+
+        public int Read(byte[] buffer, int offset, int count) => Inner.Read(buffer, offset, count);
+
+        public void Write(byte[] buffer, int offset, int count)
+        {
+            _threads.Add(Environment.CurrentManagedThreadId);
+            Inner.Write(buffer, offset, count);
+        }
+
+        public void SetBreak(bool on) => Inner.SetBreak(on);
+
+        public void Dispose() => Inner.Dispose();
+    }
 }

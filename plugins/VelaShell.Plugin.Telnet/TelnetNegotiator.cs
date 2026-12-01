@@ -14,12 +14,30 @@ namespace VelaShell.Plugin.Telnet;
 ///   <item><b>子协商载荷里的 0xFF 同样要双写</b> —— NAWS 只在窗口宽或高恰为 255
 ///     (或 65280+)时才踩到,几乎必然被漏掉。</item>
 ///   <item><b>只在状态真的变化时回应</b> —— RFC 854 的要求。对已生效的选项再回一次
-///     WILL/DO 就是协商回环,两端能一直对着刷。</item>
+///     WILL/DO 就是协商回环,两端能一直对着刷。我们**主动请求**过的选项还要记成"待确认"
+///     (RFC 1143 的 WANTYES):对端的 DO/WILL 是对我们请求的确认,不是新请求,不再回应;
+///     对端的 DONT/WONT 是拒绝,同样不回应。</item>
 /// </list>
+/// <para>
+/// 线程:读泵调 <see cref="Process" />,写侧调 <see cref="EncodeOutbound" /> 与
+/// <see cref="BuildWindowSize" />,界面线程读几个状态属性 —— 选项表是 <see cref="HashSet{T}" />,
+/// 读写并发不安全,所以全部入口共用一把锁(每次持有的时间是微秒级)。
+/// </para>
 /// </summary>
 /// <param name="config">协商策略(TERM、回车模式、是否要 BINARY)。</param>
 internal sealed class TelnetNegotiator(TelnetConfig config)
 {
+    /// <summary>子协商载荷最多保留这么多字节。我们只处理 TERMINAL-TYPE SEND(2 字节),更长的一律不关心。</summary>
+    internal const int MaxStoredSubnegotiation = 1024;
+
+    /// <summary>
+    /// 一段子协商超过这么多字节仍没等到 <c>IAC SE</c>,就当它坏了、回到数据态。
+    /// 不设这道闸,一台发了 <c>IAC SB</c> 却永远不发 <c>IAC SE</c> 的设备(固件 bug)
+    /// 会让之后的全部输出都被当成子协商吞掉 —— 屏幕从此不动。
+    /// 64KB 远大于任何正常的子协商(MUD 的 GMCP 之类 JSON 载荷也是 KB 级)。
+    /// </summary>
+    internal const int MaxSubnegotiation = 64 * 1024;
+
     /// <summary>入方向解析状态。</summary>
     private enum State
     {
@@ -31,14 +49,29 @@ internal sealed class TelnetNegotiator(TelnetConfig config)
         SubnegotiationIac
     }
 
+    private readonly Lock _gate = new();
+
     // 本端(我们 WILL 了什么)与对端(我们 DO 了什么)的启用状态。
     private readonly HashSet<byte> _localEnabled = [];
     private readonly HashSet<byte> _remoteEnabled = [];
+
+    // 我们主动发出、还没等到回音的请求(RFC 1143 的 WANTYES)。
+    private readonly HashSet<byte> _localRequested = [];
+    private readonly HashSet<byte> _remoteRequested = [];
+
     private readonly List<byte> _subnegotiation = [];
+    private int _subnegotiationLength;
 
     private State _state = State.Data;
     private byte _command;
     private bool _lastWasCarriageReturn;
+
+    /// <summary>
+    /// 上一次出方向写入以裸 CR 收尾,我们已经替它补了 LF / NUL。
+    /// 下一次写入若正好以同一个字节开头(粘贴的 CRLF 恰好被切在两次写入之间),就吞掉它,
+    /// 否则线上会是 <c>CR LF LF</c> —— 多出一个空行。
+    /// </summary>
+    private bool _outboundEndedWithCarriageReturn;
 
     /// <summary>当前窗口列数(NAWS 生效后每次变化都会重发)。</summary>
     private int _columns = 80;
@@ -47,26 +80,26 @@ internal sealed class TelnetNegotiator(TelnetConfig config)
     private int _rows = 24;
 
     /// <summary>对端是否已启用 ECHO(它负责回显我们的输入)。</summary>
-    public bool RemoteEcho => _remoteEnabled.Contains(TelnetProtocol.OptionEcho);
+    public bool RemoteEcho => IsEnabled(_remoteEnabled, TelnetProtocol.OptionEcho);
 
     /// <summary>对端是否已启用 SUPPRESS-GO-AHEAD。</summary>
-    public bool RemoteSuppressGoAhead => _remoteEnabled.Contains(TelnetProtocol.OptionSuppressGoAhead);
+    public bool RemoteSuppressGoAhead => IsEnabled(_remoteEnabled, TelnetProtocol.OptionSuppressGoAhead);
 
     /// <summary>出方向是否已进入 BINARY(8 位透明:不再改写回车)。</summary>
-    public bool BinaryOutbound => _localEnabled.Contains(TelnetProtocol.OptionBinary);
+    public bool BinaryOutbound => IsEnabled(_localEnabled, TelnetProtocol.OptionBinary);
 
     /// <summary>入方向是否已进入 BINARY(不再做 CR NUL → CR 归一)。</summary>
-    public bool BinaryInbound => _remoteEnabled.Contains(TelnetProtocol.OptionBinary);
+    public bool BinaryInbound => IsEnabled(_remoteEnabled, TelnetProtocol.OptionBinary);
 
     /// <summary>NAWS 是否已启用(对端 DO 过)。</summary>
-    public bool NawsEnabled => _localEnabled.Contains(TelnetProtocol.OptionNaws);
+    public bool NawsEnabled => IsEnabled(_localEnabled, TelnetProtocol.OptionNaws);
 
     /// <summary>
     /// 连接建立后主动发出的第一批协商。
     /// <para>
     /// 只发**我们真正想要**的四项(+ 可选 BINARY):TERMINAL-TYPE 与 NAWS 由我们提供,
     /// ECHO 与 SGA 要对端提供 —— RFC 858 明确这两项同时生效才是"逐字符回显",
-    /// 也就是 vim/htop 能工作的前提。
+    /// 也就是 vim/htop 能工作的前提。每一项都记成"待确认",对端的应答据此识别为确认而非新请求。
     /// </para>
     /// </summary>
     /// <param name="columns">初始列数。</param>
@@ -74,21 +107,24 @@ internal sealed class TelnetNegotiator(TelnetConfig config)
     /// <returns>要发给对端的字节。</returns>
     public byte[] BuildInitialRequests(int columns, int rows)
     {
-        _columns = Normalize(columns, 80);
-        _rows = Normalize(rows, 24);
-        List<byte> output = [];
-        Command(output, TelnetProtocol.Will, TelnetProtocol.OptionTerminalType);
-        Command(output, TelnetProtocol.Will, TelnetProtocol.OptionNaws);
-        Command(output, TelnetProtocol.Will, TelnetProtocol.OptionSuppressGoAhead);
-        Command(output, TelnetProtocol.Do, TelnetProtocol.OptionSuppressGoAhead);
-        Command(output, TelnetProtocol.Do, TelnetProtocol.OptionEcho);
-        if (config.RequestBinary)
+        lock (_gate)
         {
-            // 按方向分别协商:我们要发 8 位透明(WILL),也要能收 8 位透明(DO)。
-            Command(output, TelnetProtocol.Will, TelnetProtocol.OptionBinary);
-            Command(output, TelnetProtocol.Do, TelnetProtocol.OptionBinary);
+            _columns = Normalize(columns, 80);
+            _rows = Normalize(rows, 24);
+            List<byte> output = [];
+            RequestLocal(output, TelnetProtocol.OptionTerminalType);
+            RequestLocal(output, TelnetProtocol.OptionNaws);
+            RequestLocal(output, TelnetProtocol.OptionSuppressGoAhead);
+            RequestRemote(output, TelnetProtocol.OptionSuppressGoAhead);
+            RequestRemote(output, TelnetProtocol.OptionEcho);
+            if (config.RequestBinary)
+            {
+                // 按方向分别协商:我们要发 8 位透明(WILL),也要能收 8 位透明(DO)。
+                RequestLocal(output, TelnetProtocol.OptionBinary);
+                RequestRemote(output, TelnetProtocol.OptionBinary);
+            }
+            return [.. output];
         }
-        return [.. output];
     }
 
     /// <summary>
@@ -102,81 +138,111 @@ internal sealed class TelnetNegotiator(TelnetConfig config)
     {
         ArgumentNullException.ThrowIfNull(data);
         ArgumentNullException.ThrowIfNull(responses);
-        foreach (byte current in input)
+        lock (_gate)
         {
-            switch (_state)
+            foreach (byte current in input)
             {
-                case State.Data:
-                    if (current == TelnetProtocol.Iac)
-                    {
-                        _state = State.Iac;
-                        break;
-                    }
-                    Emit(data, current);
-                    break;
-
-                case State.Iac:
-                    if (current == TelnetProtocol.Iac)
-                    {
-                        // IAC IAC = 一个字面的 0xFF。
-                        _state = State.Data;
-                        Emit(data, TelnetProtocol.Iac);
-                        break;
-                    }
-                    if (current is TelnetProtocol.Will or TelnetProtocol.Wont
-                        or TelnetProtocol.Do or TelnetProtocol.Dont)
-                    {
-                        _command = current;
-                        _state = State.Negotiate;
-                        break;
-                    }
-                    if (current == TelnetProtocol.Sb)
-                    {
-                        _state = State.SubnegotiationStart;
-                        break;
-                    }
-                    // 其余单字节命令(GA / NOP / DM…)对全屏终端没有意义,吃掉即可。
-                    _state = State.Data;
-                    break;
-
-                case State.Negotiate:
-                    Negotiate(_command, current, responses);
-                    _state = State.Data;
-                    break;
-
-                case State.SubnegotiationStart:
-                    _subnegotiation.Clear();
-                    _subnegotiation.Add(current); // 选项码
-                    _state = State.Subnegotiation;
-                    break;
-
-                case State.Subnegotiation:
-                    if (current == TelnetProtocol.Iac)
-                    {
-                        _state = State.SubnegotiationIac;
-                        break;
-                    }
-                    _subnegotiation.Add(current);
-                    break;
-
-                case State.SubnegotiationIac:
-                    if (current == TelnetProtocol.Iac)
-                    {
-                        // 载荷里的字面 0xFF(对端按规范双写过)。
-                        _subnegotiation.Add(TelnetProtocol.Iac);
-                        _state = State.Subnegotiation;
-                        break;
-                    }
-                    if (current == TelnetProtocol.Se)
-                    {
-                        HandleSubnegotiation(responses);
-                        _state = State.Data;
-                        break;
-                    }
-                    // 规范外的写法:当作子协商被打断,回到数据态重新同步。
-                    _state = State.Data;
-                    break;
+                Step(current, data, responses);
             }
+        }
+    }
+
+    private void Step(byte current, List<byte> data, List<byte> responses)
+    {
+        switch (_state)
+        {
+            case State.Data:
+                if (current == TelnetProtocol.Iac)
+                {
+                    _state = State.Iac;
+                    break;
+                }
+                Emit(data, current);
+                break;
+
+            case State.Iac:
+                if (current == TelnetProtocol.Iac)
+                {
+                    // IAC IAC = 一个字面的 0xFF。
+                    _state = State.Data;
+                    Emit(data, TelnetProtocol.Iac);
+                    break;
+                }
+                if (current is TelnetProtocol.Will or TelnetProtocol.Wont
+                    or TelnetProtocol.Do or TelnetProtocol.Dont)
+                {
+                    _command = current;
+                    _state = State.Negotiate;
+                    break;
+                }
+                if (current == TelnetProtocol.Sb)
+                {
+                    _state = State.SubnegotiationStart;
+                    break;
+                }
+                // 其余单字节命令(GA / NOP / DM…)对全屏终端没有意义,吃掉即可。
+                _state = State.Data;
+                break;
+
+            case State.Negotiate:
+                Negotiate(_command, current, responses);
+                _state = State.Data;
+                break;
+
+            case State.SubnegotiationStart:
+                _subnegotiation.Clear();
+                _subnegotiation.Add(current); // 选项码
+                _subnegotiationLength = 1;
+                _state = State.Subnegotiation;
+                break;
+
+            case State.Subnegotiation:
+                if (current == TelnetProtocol.Iac)
+                {
+                    _state = State.SubnegotiationIac;
+                    break;
+                }
+                AppendSubnegotiation(current, data);
+                break;
+
+            case State.SubnegotiationIac:
+                if (current == TelnetProtocol.Iac)
+                {
+                    // 载荷里的字面 0xFF(对端按规范双写过)。
+                    _state = State.Subnegotiation;
+                    AppendSubnegotiation(TelnetProtocol.Iac, data);
+                    break;
+                }
+                if (current == TelnetProtocol.Se)
+                {
+                    HandleSubnegotiation(responses);
+                    _subnegotiation.Clear();
+                    _state = State.Data;
+                    break;
+                }
+                // 规范外的写法:当作子协商被打断,回到数据态重新同步。
+                _subnegotiation.Clear();
+                _state = State.Data;
+                break;
+        }
+    }
+
+    /// <summary>
+    /// 收一个子协商载荷字节。超过 <see cref="MaxStoredSubnegotiation" /> 的部分不再保存(内存有界),
+    /// 超过 <see cref="MaxSubnegotiation" /> 还没结束就放弃这段子协商,当前字节起按数据处理。
+    /// </summary>
+    private void AppendSubnegotiation(byte value, List<byte> data)
+    {
+        if (++_subnegotiationLength > MaxSubnegotiation)
+        {
+            _subnegotiation.Clear();
+            _state = State.Data;
+            Emit(data, value);
+            return;
+        }
+        if (_subnegotiation.Count < MaxStoredSubnegotiation)
+        {
+            _subnegotiation.Add(value);
         }
     }
 
@@ -187,35 +253,54 @@ internal sealed class TelnetNegotiator(TelnetConfig config)
     /// 而这个方法看到的还有粘贴内容与 ZMODEM 帧 —— 对整条出方向流改写会把它们打坏。
     /// BINARY 谈成时按 8 位透明原样发;没谈成才退回 NVT 的 CR 规则(那种对端本来也跑不了 ZMODEM)。
     /// </para>
+    /// <para>
+    /// 调用方必须串行调用(会话在写锁里调):跨调用记着"上一次是否以裸 CR 收尾"。
+    /// </para>
     /// </summary>
     /// <param name="data">用户数据。</param>
     /// <returns>线上字节。</returns>
     public byte[] EncodeOutbound(ReadOnlySpan<byte> data)
     {
-        List<byte> output = [with(data.Length + 8)];
-        bool rewriteCarriageReturn = !BinaryOutbound && config.EnterMode != TelnetEnterMode.Cr;
-        for (int index = 0; index < data.Length; index++)
+        lock (_gate)
         {
-            byte current = data[index];
-            if (current == TelnetProtocol.Iac)
+            List<byte> output = [with(data.Length + 8)];
+            bool rewriteCarriageReturn = !_localEnabled.Contains(TelnetProtocol.OptionBinary)
+                                         && config.EnterMode != TelnetEnterMode.Cr;
+            byte filler = config.EnterMode == TelnetEnterMode.CrLf ? (byte)0x0A : (byte)0x00;
+            int start = 0;
+            if (_outboundEndedWithCarriageReturn)
             {
-                output.Add(TelnetProtocol.Iac);
-                output.Add(TelnetProtocol.Iac);
-                continue;
+                _outboundEndedWithCarriageReturn = false;
+                // 上一次已经替那个 CR 补过 filler:本次若正以它开头,就是同一个换行的后半截。
+                if (rewriteCarriageReturn && data.Length > 0 && data[0] == filler)
+                {
+                    start = 1;
+                }
             }
-            output.Add(current);
-            if (!rewriteCarriageReturn || current != 0x0D)
+            for (int index = start; index < data.Length; index++)
             {
-                continue;
+                byte current = data[index];
+                if (current == TelnetProtocol.Iac)
+                {
+                    output.Add(TelnetProtocol.Iac);
+                    output.Add(TelnetProtocol.Iac);
+                    continue;
+                }
+                output.Add(current);
+                if (!rewriteCarriageReturn || current != 0x0D)
+                {
+                    continue;
+                }
+                // 已经是 CR LF 就别再补:补了会变成两行。
+                if (index + 1 < data.Length && data[index + 1] is 0x0A or 0x00)
+                {
+                    continue;
+                }
+                output.Add(filler);
+                _outboundEndedWithCarriageReturn = index == data.Length - 1;
             }
-            // 已经是 CR LF 就别再补:补了会变成两行。
-            if (index + 1 < data.Length && data[index + 1] is 0x0A or 0x00)
-            {
-                continue;
-            }
-            output.Add(config.EnterMode == TelnetEnterMode.CrLf ? (byte)0x0A : (byte)0x00);
+            return [.. output];
         }
-        return [.. output];
     }
 
     /// <summary>
@@ -227,12 +312,17 @@ internal sealed class TelnetNegotiator(TelnetConfig config)
     /// <returns>要发送的字节;无需发送时为 null。</returns>
     public byte[]? BuildWindowSize(int columns, int rows)
     {
-        int normalizedColumns = Normalize(columns, _columns);
-        int normalizedRows = Normalize(rows, _rows);
-        bool unchanged = normalizedColumns == _columns && normalizedRows == _rows;
-        _columns = normalizedColumns;
-        _rows = normalizedRows;
-        return !NawsEnabled || unchanged ? null : BuildWindowSizeFrame(normalizedColumns, normalizedRows);
+        lock (_gate)
+        {
+            int normalizedColumns = Normalize(columns, _columns);
+            int normalizedRows = Normalize(rows, _rows);
+            bool unchanged = normalizedColumns == _columns && normalizedRows == _rows;
+            _columns = normalizedColumns;
+            _rows = normalizedRows;
+            return !_localEnabled.Contains(TelnetProtocol.OptionNaws) || unchanged
+                ? null
+                : BuildWindowSizeFrame(normalizedColumns, normalizedRows);
+        }
     }
 
     private static byte[] BuildWindowSizeFrame(int columns, int rows)
@@ -260,18 +350,24 @@ internal sealed class TelnetNegotiator(TelnetConfig config)
             case TelnetProtocol.Will:
                 if (WantRemote(option))
                 {
-                    if (_remoteEnabled.Add(option))
+                    bool requested = _remoteRequested.Remove(option);
+                    // 状态变了才回;是对我们 DO 的确认时也不回(RFC 1143),否则两端对刷。
+                    if (_remoteEnabled.Add(option) && !requested)
                     {
                         Command(responses, TelnetProtocol.Do, option);
                     }
-                    // 已启用:不再回应(RFC 854:状态没变就不回,否则两端对刷)。
                     break;
                 }
                 Command(responses, TelnetProtocol.Dont, option);
                 break;
 
-            // 对端说"我不启用 x":状态变了才回 DONT。
+            // 对端说"我不启用 x":拒绝我们的请求时不回,撤销已生效的选项时回 DONT。
             case TelnetProtocol.Wont:
+                if (_remoteRequested.Remove(option))
+                {
+                    _ = _remoteEnabled.Remove(option);
+                    break;
+                }
                 if (_remoteEnabled.Remove(option))
                 {
                     Command(responses, TelnetProtocol.Dont, option);
@@ -282,7 +378,8 @@ internal sealed class TelnetNegotiator(TelnetConfig config)
             case TelnetProtocol.Do:
                 if (WantLocal(option))
                 {
-                    if (_localEnabled.Add(option))
+                    bool requested = _localRequested.Remove(option);
+                    if (_localEnabled.Add(option) && !requested)
                     {
                         Command(responses, TelnetProtocol.Will, option);
                     }
@@ -299,6 +396,11 @@ internal sealed class TelnetNegotiator(TelnetConfig config)
 
             // 对端说"请你别启用 x"。
             case TelnetProtocol.Dont:
+                if (_localRequested.Remove(option))
+                {
+                    _ = _localEnabled.Remove(option);
+                    break;
+                }
                 if (_localEnabled.Remove(option))
                 {
                     Command(responses, TelnetProtocol.Wont, option);
@@ -368,13 +470,37 @@ internal sealed class TelnetNegotiator(TelnetConfig config)
     /// </summary>
     private void Emit(List<byte> data, byte value)
     {
-        if (!BinaryInbound && _lastWasCarriageReturn && value == 0x00)
+        if (!_remoteEnabled.Contains(TelnetProtocol.OptionBinary) && _lastWasCarriageReturn && value == 0x00)
         {
             _lastWasCarriageReturn = false;
             return;
         }
         _lastWasCarriageReturn = value == 0x0D;
         data.Add(value);
+    }
+
+    private bool IsEnabled(HashSet<byte> options, byte option)
+    {
+        lock (_gate)
+        {
+            return options.Contains(option);
+        }
+    }
+
+    private void RequestLocal(List<byte> output, byte option)
+    {
+        if (!_localEnabled.Contains(option) && _localRequested.Add(option))
+        {
+            Command(output, TelnetProtocol.Will, option);
+        }
+    }
+
+    private void RequestRemote(List<byte> output, byte option)
+    {
+        if (!_remoteEnabled.Contains(option) && _remoteRequested.Add(option))
+        {
+            Command(output, TelnetProtocol.Do, option);
+        }
     }
 
     private static void AppendEscaped(List<byte> output, byte value)

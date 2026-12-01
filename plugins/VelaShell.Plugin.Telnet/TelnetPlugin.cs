@@ -31,19 +31,27 @@ public sealed class TelnetPlugin : IVelaPlugin
         _terminal = new(context);
         _registration = context.Protocols.Register(BuildDescriptor(context), _terminal);
         // 语言切换后重注册:表单标签是插件自己的文案,宿主不会替我们翻。
-        context.Events.LocaleChanged += _ => Reregister();
+        context.Events.LocaleChanged += OnLocaleChanged;
         return Task.CompletedTask;
     }
 
     /// <inheritdoc />
     public Task DeactivateAsync(CancellationToken cancellationToken)
     {
+        // 不退订的话宿主的事件表一直握着本插件实例,可收集 ALC 就卸不掉这份程序集。
+        if (_context is { } context)
+        {
+            context.Events.LocaleChanged -= OnLocaleChanged;
+        }
         _registration?.Dispose();
         _registration = null;
         _terminal = null;
         _context = null;
         return Task.CompletedTask;
     }
+
+    /// <summary>语言切换:按新语言重注册。命名方法而不是 lambda —— 停用时要能退订。</summary>
+    private void OnLocaleChanged(string locale) => Reregister();
 
     private void Reregister()
     {

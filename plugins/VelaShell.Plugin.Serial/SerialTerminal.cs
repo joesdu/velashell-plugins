@@ -20,7 +20,13 @@ internal sealed class SerialTerminal(
     Func<SerialConfig, ISerialPortHandle>? open = null) : IProtocolTerminal, IProtocolChoiceSource
 {
     /// <inheritdoc />
-    public Task<IProtocolTerminalSession> ConnectAsync(
+    /// <remarks>
+    /// 打开端口放在线程池上做,而且可取消:<c>SerialPort.Open</c> 是阻塞调用,
+    /// Windows 上设备不在场的蓝牙虚拟串口一次要卡十几秒。它中途打断不了 ——
+    /// 取消时调用方立刻拿到 <see cref="OperationCanceledException" />,而那次打开等它自己返回后
+    /// 再把端口关掉,免得一个没人要的会话占着 COM 口。
+    /// </remarks>
+    public async Task<IProtocolTerminalSession> ConnectAsync(
         ProtocolConnectRequest request,
         ProtocolTerminalOptions options,
         CancellationToken cancellationToken = default)
@@ -35,16 +41,39 @@ internal sealed class SerialTerminal(
             // "PortName cannot be empty" 的英文 ArgumentException 给用户看。
             throw new ProtocolConnectionException(loc["Serial_ErrNoPort"]);
         }
+        cancellationToken.ThrowIfCancellationRequested();
+        Task<SerialSession> opening = Task.Run(() => SerialSession.Connect(config, context.Log, open), CancellationToken.None);
+        SerialSession session;
         try
         {
-            var session = SerialSession.Connect(config, context.Log, open);
-            sessions.Add(session);
-            return Task.FromResult<IProtocolTerminalSession>(session);
+            session = await opening.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _ = opening.ContinueWith(CloseAbandoned, context.Log, CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            throw;
         }
         catch (Exception ex)
         {
             throw new ProtocolConnectionException(Explain(ex, config.PortName, loc), ex);
         }
+        sessions.Add(session);
+        return session;
+    }
+
+    /// <summary>用户已经取消、但端口后来才打开成功:关掉它。打开失败就只是观察掉那个异常。</summary>
+    private static void CloseAbandoned(Task<SerialSession> opening, object? state)
+    {
+        if (!opening.IsCompletedSuccessfully)
+        {
+            _ = opening.Exception; // 已经没人等这次打开了,别留成未观察的异常。
+            return;
+        }
+        _ = opening.Result.DisposeAsync().AsTask().ContinueWith(
+            static (closing, log) => ((VelaShell.PluginSdk.Logging.IPluginLogger)log!).Warn(
+                $"Serial: closing an abandoned port failed — {closing.Exception?.GetBaseException().Message}"),
+            state, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
     }
 
     /// <summary>

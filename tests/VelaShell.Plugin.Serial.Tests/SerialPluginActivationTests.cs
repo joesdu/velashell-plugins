@@ -187,6 +187,58 @@ public sealed class SerialPluginActivationTests
     }
 
     [TestMethod]
+    public async Task Connect_CanBeCancelledWhileTheOpenHangs_AndTheLateOpenIsClosed()
+    {
+        // SerialPort.Open 是阻塞调用(设备不在场的蓝牙 COM 口能卡十几秒),中途打断不了:
+        // 取消必须立刻生效,而那次迟到的打开在返回后由我们关掉,不能占着端口。
+        using TestPluginContext context = NewContext();
+        using var release = new ManualResetEventSlim();
+        var port = new FakeSerialPort();
+        var terminal = new SerialTerminal(context, new SerialSessionRegistry(), _ =>
+        {
+            release.Wait(TimeSpan.FromSeconds(10));
+            return port;
+        });
+        using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+
+        _ = await Assert.ThrowsAsync<OperationCanceledException>(
+            () => terminal.ConnectAsync(new() { Host = "COM9", Port = 0 }, new("xterm-256color", 80, 24), cancel.Token));
+        Assert.IsFalse(port.IsDisposed);
+
+        release.Set();
+        for (int i = 0; i < 200 && !port.IsDisposed; i++)
+        {
+            await Task.Delay(25);
+        }
+        Assert.IsTrue(port.IsDisposed, "取消之后才打开成功的端口必须被关掉");
+    }
+
+    [TestMethod]
+    public void Deactivate_ReleasesThePluginFromTheHostEvents()
+    {
+        // 语言切换的订阅不退订,宿主的事件表就一直握着插件实例,可收集 ALC 卸不掉这份程序集。
+        using TestPluginContext context = NewContext();
+        WeakReference plugin = ActivateThenDeactivate(context);
+
+        for (int i = 0; i < 5 && plugin.IsAlive; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+
+        Assert.IsFalse(plugin.IsAlive, "停用后插件实例仍被宿主对象引用着");
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static WeakReference ActivateThenDeactivate(TestPluginContext context)
+    {
+        var plugin = new SerialPlugin();
+        plugin.ActivateAsync(context, CancellationToken.None).GetAwaiter().GetResult();
+        plugin.DeactivateAsync(CancellationToken.None).GetAwaiter().GetResult();
+        return new WeakReference(plugin);
+    }
+
+    [TestMethod]
     public async Task Deactivate_RemovesEverythingItRegistered()
     {
         using TestPluginContext context = NewContext();
