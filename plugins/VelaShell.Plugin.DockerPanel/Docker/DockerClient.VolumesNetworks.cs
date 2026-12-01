@@ -41,7 +41,7 @@ public sealed partial class DockerClient
 
     /// <summary>清理未被任何容器使用的卷。同样会丢数据。</summary>
     public Task<PruneReport> PruneVolumesAsync(CancellationToken cancellationToken = default) =>
-        PostJsonAsync<PruneReport>("/volumes/prune", null, cancellationToken);
+        PostJsonAsync<PruneReport>("/volumes/prune", null, NoTimeout, cancellationToken);
 
     // ─────────────────────────── 网络 ───────────────────────────
 
@@ -97,7 +97,7 @@ public sealed partial class DockerClient
 
     /// <summary>清理未使用的网络。</summary>
     public Task<PruneReport> PruneNetworksAsync(CancellationToken cancellationToken = default) =>
-        PostJsonAsync<PruneReport>("/networks/prune", null, cancellationToken);
+        PostJsonAsync<PruneReport>("/networks/prune", null, NoTimeout, cancellationToken);
 }
 
 /// <summary>新建网络的响应。</summary>

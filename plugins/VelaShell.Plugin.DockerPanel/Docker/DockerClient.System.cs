@@ -22,17 +22,17 @@ public sealed partial class DockerClient
     /// 磁盘用量(<c>docker system df -v</c>)。
     /// <para>
     /// 这条请求在镜像多的机器上要几秒 —— daemon 得把每个卷都 du 一遍。
-    /// 界面因此不把它挂在自动刷新上,只在进"系统"页与手动重算时发。
+    /// 界面因此不把它挂在自动刷新上,只在进"系统"页与手动重算时发;也因此不套 30 秒时限。
     /// </para>
     /// </summary>
     public Task<DiskUsage> DiskUsageAsync(CancellationToken cancellationToken = default) =>
-        GetJsonAsync<DiskUsage>("/system/df", cancellationToken);
+        GetJsonAsync<DiskUsage>("/system/df", NoTimeout, cancellationToken);
 
     /// <summary>清理已停止的容器。</summary>
     public Task<PruneReport> PruneContainersAsync(CancellationToken cancellationToken = default) =>
-        PostJsonAsync<PruneReport>("/containers/prune", null, cancellationToken);
+        PostJsonAsync<PruneReport>("/containers/prune", null, NoTimeout, cancellationToken);
 
     /// <summary>清理构建缓存。</summary>
     public Task<PruneReport> PruneBuildCacheAsync(bool all = false, CancellationToken cancellationToken = default) =>
-        PostJsonAsync<PruneReport>("/build/prune" + Query(("all", all ? "1" : "0")), null, cancellationToken);
+        PostJsonAsync<PruneReport>("/build/prune" + Query(("all", all ? "1" : "0")), null, NoTimeout, cancellationToken);
 }

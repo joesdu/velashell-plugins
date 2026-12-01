@@ -88,10 +88,18 @@ internal sealed class IndexRow : ObservableObject
     public IReadOnlyList<IndexKeyChip> Keys { get; init; } = [];
 
     /// <summary>形态。</summary>
-    public IndexForm Form { get; init; }
+    public IndexForm Form
+    {
+        get;
+        set => SetProperty(ref field, value);
+    }
 
-    /// <summary>类型列文字。</summary>
-    public string TypeText { get; init; } = "";
+    /// <summary>类型列文字(多键探测是表格出来之后才补的,所以可变)。</summary>
+    public string TypeText
+    {
+        get;
+        set => SetProperty(ref field, value);
+    } = "";
 
     /// <summary>属性标签。</summary>
     public IReadOnlyList<IndexAttrChip> Attributes { get; init; } = [];
@@ -121,7 +129,11 @@ internal sealed class IndexRow : ObservableObject
     public DateTime? Since { get; init; }
 
     /// <summary>多键。</summary>
-    public bool MultiKey { get; init; }
+    public bool MultiKey
+    {
+        get;
+        set => SetProperty(ref field, value);
+    }
 
     /// <summary>被标成"未使用"(名称与 ops 变橙)。</summary>
     public bool IsUnused { get; init; }
@@ -477,6 +489,12 @@ internal sealed class FailureReasonRow
 
     /// <summary>在网格中查看时用的筛选。</summary>
     public required string Filter { get; init; }
+
+    /// <summary>「在网格中查看」链接的字(这一组太大、筛选退成全部不符合的文档时是「查看全部不通过」)。</summary>
+    public string ViewText { get; init; } = "";
+
+    /// <summary>链接的悬停说明;按 _id 精确列出这一组时为 <see langword="null" />。</summary>
+    public string? ViewTip { get; init; }
 }
 
 /// <summary>选项页里的一条 TTL 索引。</summary>

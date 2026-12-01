@@ -23,6 +23,14 @@ internal sealed partial class GridFsTabViewModel
     /// <summary>缩略图只读这么大以内的图片(整块进内存,一屏几十张)。</summary>
     private const long ThumbnailLimit = 4L * 1024 * 1024;
 
+    /// <summary>一次最多给多少张图出缩略图。</summary>
+    private const int ThumbnailsPerView = 120;
+
+    /// <summary>跨刷新的缩略图缓存;容量必须大于 <see cref="ThumbnailsPerView" />。</summary>
+    private readonly GridFsThumbnailCache _thumbnails = new(ThumbnailsPerView * 2);
+
+    private bool _disposed;
+
     private readonly Queue<GridFsTransfer> _queue = new();
     private readonly List<GridFsEntry> _pendingRows = [];
     private readonly DispatcherTimer _transferTicker;
@@ -293,13 +301,15 @@ internal sealed partial class GridFsTabViewModel
     internal async Task DownloadToFolderAsync(IReadOnlyList<GridFsEntry> targets, string folder)
     {
         var jobs = new List<GridFsTransfer>();
+        // 同一批里撞名(不同虚拟目录下的同名文件平铺到一处、清洗后同名)与本地已有的文件都不覆盖:另起 name (2).ext。
+        var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
             foreach (GridFsEntry target in targets)
             {
                 if (target is { IsFile: true, File: { } file })
                 {
-                    jobs.Add(DownloadJob(file, SafeLocalPath(folder, file.BaseName)));
+                    jobs.Add(DownloadJob(file, UniqueLocalPath(SafeLocalPath(folder, file.BaseName), taken), keepExisting: true));
                 }
                 else if (target.IsFolder)
                 {
@@ -307,7 +317,8 @@ internal sealed partial class GridFsTabViewModel
                     root = GridFsPaths.BaseName(root);
                     foreach (GridFsFile inner in await Service.FilesUnderAsync(target.Path, latestOnly: true).ConfigureAwait(true))
                     {
-                        jobs.Add(DownloadJob(inner, SafeLocalPath(folder, root + "/" + inner.Filename[target.Path.Length..])));
+                        string path = SafeLocalPath(folder, root + "/" + inner.Filename[target.Path.Length..]);
+                        jobs.Add(DownloadJob(inner, UniqueLocalPath(path, taken), keepExisting: true));
                     }
                 }
             }
@@ -328,10 +339,11 @@ internal sealed partial class GridFsTabViewModel
         return Task.CompletedTask;
     }
 
-    private static GridFsTransfer DownloadJob(GridFsFile file, string localPath, Func<string, Task>? then = null) => new()
+    private static GridFsTransfer DownloadJob(GridFsFile file, string localPath, Func<string, Task>? then = null, bool keepExisting = false) => new()
     {
         Kind = GridFsTransferKind.Download,
         LocalPath = localPath,
+        KeepExisting = keepExisting,
         Filename = file.Filename,
         Source = file,
         Size = file.Length,
@@ -366,6 +378,24 @@ internal sealed partial class GridFsTabViewModel
         string rootFull = Path.GetFullPath(root);
         string rootWithSep = rootFull.EndsWith(Path.DirectorySeparatorChar) ? rootFull : rootFull + Path.DirectorySeparatorChar;
         return full.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase) ? full : Path.Combine(rootFull, parts[^1]);
+    }
+
+    /// <summary>
+    /// 避让同名:<paramref name="path" /> 已存在(文件或目录)或已被这一批占用时依次试 <c>name (2).ext</c>、<c>name (3).ext</c>…;
+    /// 选中的那个记进 <paramref name="taken" />。
+    /// </summary>
+    internal static string UniqueLocalPath(string path, ISet<string> taken)
+    {
+        string directory = Path.GetDirectoryName(path) ?? "";
+        string stem = Path.GetFileNameWithoutExtension(path);
+        string extension = Path.GetExtension(path);
+        string candidate = path;
+        for (int n = 2; taken.Contains(candidate) || File.Exists(candidate) || Directory.Exists(candidate); n++)
+        {
+            candidate = Path.Combine(directory, $"{stem} ({n.ToString(CultureInfo.InvariantCulture)}){extension}");
+        }
+        _ = taken.Add(candidate);
+        return candidate;
     }
 
     /// <summary>一段文件名里换掉本机不允许的字符;Windows 的保留名(CON、NUL…)前面加下划线。</summary>
@@ -452,11 +482,21 @@ internal sealed partial class GridFsTabViewModel
                     else
                     {
                         _ = Directory.CreateDirectory(Path.GetDirectoryName(job.LocalPath)!);
-                        await using (var target = new FileStream(job.LocalPath, FileMode.Create, FileAccess.Write, FileShare.None,
+                        // 先写到旁边的 .part,写完再挪过去:中途失败 / 取消只删半截的临时文件,
+                        // 绝不会动到目标位置上原本就有的那个文件。
+                        job.PartPath = $"{job.LocalPath}.{Guid.NewGuid().ToString("N")[..8]}.part";
+                        await using (var target = new FileStream(job.PartPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                                          1 << 16, FileOptions.Asynchronous))
                         {
                             await Service.DownloadAsync(job.Source!.Id, target, job.Reporter, cts.Token).ConfigureAwait(true);
                         }
+                        if (job.KeepExisting && (File.Exists(job.LocalPath) || Directory.Exists(job.LocalPath)))
+                        {
+                            // 排队期间那个名字被别人占了:照样不覆盖。
+                            job.LocalPath = UniqueLocalPath(job.LocalPath, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                        }
+                        File.Move(job.PartPath, job.LocalPath, overwrite: !job.KeepExisting);
+                        job.PartPath = null;
                         if (job.Then is { } then)
                         {
                             await then(job.LocalPath).ConfigureAwait(true);
@@ -561,18 +601,39 @@ internal sealed partial class GridFsTabViewModel
 
     private static void DeletePartial(GridFsTransfer job)
     {
-        if (job.Kind != GridFsTransferKind.Download)
+        // 只删自己写的临时文件;目标路径上的文件(可能是用户原有的)一概不碰。
+        if (job.Kind != GridFsTransferKind.Download || job.PartPath is not { } part)
         {
             return;
         }
         try
         {
-            File.Delete(job.LocalPath);
+            File.Delete(part);
+            job.PartPath = null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // 删不掉半截文件不影响主流程;它会在下一次同名下载时被覆盖。
+            // 删不掉半截文件不影响主流程。
         }
+    }
+
+    /// <summary>传输队列还在跑时关标签 = 全部取消:先问一句。</summary>
+    public override async Task<bool> ConfirmCloseAsync()
+    {
+        if (_current is null && _queue.Count == 0)
+        {
+            return await base.ConfirmCloseAsync().ConfigureAwait(true);
+        }
+        int count = _queue.Count + (_current is null ? 0 : 1);
+        bool confirmed = await Workspace.ConfirmAsync(new()
+        {
+            Title = Loc["Fs_CloseTransfersTitle"],
+            Message = Loc.Format("Fs_CloseTransfersBody", count),
+            ConfirmLabel = Loc["Fs_CloseTransfersConfirm"],
+            IconKey = "Mongo.triangle-alert",
+            Danger = true
+        }).ConfigureAwait(true);
+        return confirmed && await base.ConfirmCloseAsync().ConfigureAwait(true);
     }
 
     private void CancelTransfers()
@@ -992,16 +1053,40 @@ internal sealed partial class GridFsTabViewModel
 
     /// <summary>
     /// 缩略图视图里给图片懒加载缩略图:只取 4 MB 以内的、最多 120 张,一张一张来 ——
-    /// 缩略图是锦上添花,不能为它把连接塞满。
+    /// 缩略图是锦上添花,不能为它把连接塞满。解出来的(按 192 宽缩小解码)进跨刷新的缓存,
+    /// 重列时命中的直接挂上,只下没见过的。
     /// </summary>
     private async Task LoadThumbnailsAsync()
     {
         _thumbCts?.Cancel();
         var cts = new CancellationTokenSource();
         _thumbCts = cts;
-        List<GridFsEntry> candidates = [.. Entries
-            .Where(static e => e is { IsFile: true, Category: GridFsCategory.Image, Thumbnail: null, File.Length: > 0 and <= ThumbnailLimit })
-            .Take(120)];
+        // 一次最多给 120 张(命中的也算):缓存容量比它大,正在显示的这些就不会被新解的挤出去释放掉。
+        List<GridFsEntry> visible = [.. Entries
+            .Where(static e => e is { IsFile: true, Category: GridFsCategory.Image, File.Length: > 0 and <= ThumbnailLimit })
+            .Take(ThumbnailsPerView)];
+        // 这一轮之外的行一律摘掉缩略图:它们的位图随时可能被挤出缓存释放,不能还挂在界面上。
+        var shown = new HashSet<GridFsEntry>(visible);
+        foreach (GridFsEntry entry in _listed)
+        {
+            if (entry.Thumbnail is not null && !shown.Contains(entry))
+            {
+                entry.Thumbnail = null;
+            }
+        }
+        var candidates = new List<GridFsEntry>();
+        foreach (GridFsEntry entry in visible)
+        {
+            if (_thumbnails.TryGet(GridFsThumbnailCache.Key(entry.File!), out Bitmap? cached))
+            {
+                entry.Thumbnail = cached;
+            }
+            else
+            {
+                entry.Thumbnail = null;
+                candidates.Add(entry);
+            }
+        }
         foreach (GridFsEntry entry in candidates)
         {
             if (cts.IsCancellationRequested)
@@ -1010,8 +1095,15 @@ internal sealed partial class GridFsTabViewModel
             }
             try
             {
+                string key = GridFsThumbnailCache.Key(entry.File!);
                 byte[] bytes = await Service.ReadAllAsync(entry.File!.Id, cts.Token).ConfigureAwait(true);
-                entry.Thumbnail = await Task.Run(() => Decode(bytes, 192), cts.Token).ConfigureAwait(true);
+                Bitmap? decoded = await Task.Run(() => Decode(bytes, 192), cts.Token).ConfigureAwait(true);
+                if (_disposed)
+                {
+                    decoded?.Dispose();
+                    return;
+                }
+                entry.Thumbnail = _thumbnails.Add(key, decoded);
             }
             catch (OperationCanceledException)
             {

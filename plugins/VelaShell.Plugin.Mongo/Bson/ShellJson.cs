@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using MongoDB.Bson;
 using MongoDB.Bson.IO;
 using MongoDB.Bson.Serialization;
@@ -33,7 +34,7 @@ public sealed class ShellJsonException(string message, int offset) : FormatExcep
 /// 认成**错误**而不是悄悄加引号 —— mongosh 自己就会在那里报错,设计稿 03 也把它画成了一条诊断。
 /// </para>
 /// </summary>
-public static class ShellJson
+public static partial class ShellJson
 {
     /// <summary>解析一份文档;空白文本视为空文档 <c>{}</c>。</summary>
     /// <exception cref="ShellJsonException">语法错误。</exception>
@@ -175,6 +176,14 @@ public static class ShellJson
                 i++;
                 continue;
             }
+            // mongosh 的 Timestamp({ t, i }) / MinKey() / MaxKey() 驱动读不了:换成它认的写法
+            // (BsonText 的 Shell 输出就是 mongosh 的样子,这样文档编辑器里没动过的字段才能原样存回去)。
+            if (IsIdentifierStart(c) && (i == 0 || !IsIdentifierPart(text[i - 1]) && text[i - 1] != '.')
+                && RewriteShellConstructor(text, i, output) is var consumed and > 0)
+            {
+                i += consumed;
+                continue;
+            }
             if (IsIdentifierStart(c) && stack.Count > 0 && stack.Peek() == '{')
             {
                 int start = i;
@@ -210,6 +219,33 @@ public static class ShellJson
         diagnostics = found;
         return output.ToString();
     }
+
+    /// <summary>
+    /// <c>Timestamp({ t: 1, i: 2 })</c> → <c>Timestamp(1, 2)</c>;<c>MinKey()</c> / <c>MaxKey()</c> → <c>{ "$minKey" : 1 }</c> / <c>{ "$maxKey" : 1 }</c>。
+    /// 不是这几种写法返回 0(什么都不写)。
+    /// </summary>
+    private static int RewriteShellConstructor(string text, int start, StringBuilder output)
+    {
+        Match timestamp = ShellTimestamp().Match(text, start);
+        if (timestamp.Success && timestamp.Index == start)
+        {
+            _ = output.Append("Timestamp(").Append(timestamp.Groups["t"].Value).Append(", ").Append(timestamp.Groups["i"].Value).Append(')');
+            return timestamp.Length;
+        }
+        Match key = ShellMinMaxKey().Match(text, start);
+        if (key.Success && key.Index == start)
+        {
+            _ = output.Append(key.Groups["kind"].Value == "Min" ? "{ \"$minKey\" : 1 }" : "{ \"$maxKey\" : 1 }");
+            return key.Length;
+        }
+        return 0;
+    }
+
+    [GeneratedRegex("""\GTimestamp\s*\(\s*\{\s*["']?t["']?\s*:\s*(?<t>\d+)\s*,\s*["']?i["']?\s*:\s*(?<i>\d+)\s*,?\s*\}\s*\)""")]
+    private static partial Regex ShellTimestamp();
+
+    [GeneratedRegex(@"\G(?<kind>Min|Max)Key\s*\(\s*\)")]
+    private static partial Regex ShellMinMaxKey();
 
     private static bool LastSignificantIsKeyPosition(StringBuilder output) => PreviousSignificant(output) is '{' or ',';
 

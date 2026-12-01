@@ -403,7 +403,13 @@ internal sealed partial class QueryTabViewModel : WorkspaceTab
     {
         _diagnosticTimer.Stop();
         _helperTimer.Stop();
-        _runCts?.Cancel();
+        if (_runCts is { } run)
+        {
+            run.Cancel();
+            // 关标签页时还在跑的语句:服务器那边也停下(不等它)。
+            KillOnServer(_runComment);
+        }
+        _probeVersion++;
         base.Dispose();
     }
 

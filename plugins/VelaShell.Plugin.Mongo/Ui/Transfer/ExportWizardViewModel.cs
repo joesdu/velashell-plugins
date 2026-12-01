@@ -736,14 +736,35 @@ internal sealed class ExportWizardViewModel : XferWizardViewModel
         MongoConnection connection = Workspace.Connection;
         if (IsMulti)
         {
-            long total = 0;
-            foreach (ExportSourceRow row in Sources)
+            // 一库几十个集合:每个两次往返(估计行数 + collStats),逐个串着等太慢 —— 与对象列表一样限 6 路并发,
+            // 到齐后回 UI 线程一次写回。
+            List<ExportSourceRow> rows = [.. Sources];
+            using var gate = new SemaphoreSlim(6);
+            (long Count, long? Bytes)[] stats = await Task.WhenAll(rows.Select(async row =>
             {
-                row.Count = await connection.EstimatedCountAsync(Database, row.Name, cancellationToken).ConfigureAwait(true) ?? 0;
-                row.CountText = BsonText.Grouped(row.Count);
-                if (row.Info.Kind != CollectionKind.View)
+                await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
                 {
-                    row.Bytes = (await connection.GetStatsAsync(Database, row.Name, cancellationToken).ConfigureAwait(true)).Size;
+                    long n = await connection.EstimatedCountAsync(Database, row.Name, cancellationToken).ConfigureAwait(false) ?? 0;
+                    long? bytes = row.Info.Kind != CollectionKind.View
+                        ? (await connection.GetStatsAsync(Database, row.Name, cancellationToken).ConfigureAwait(false)).Size
+                        : null;
+                    return (n, bytes);
+                }
+                finally
+                {
+                    _ = gate.Release();
+                }
+            })).ConfigureAwait(true);
+            long total = 0;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                ExportSourceRow row = rows[i];
+                row.Count = stats[i].Count;
+                row.CountText = BsonText.Grouped(row.Count);
+                if (stats[i].Bytes is { } size)
+                {
+                    row.Bytes = size;
                 }
                 if (row.IsChecked)
                 {
@@ -764,6 +785,8 @@ internal sealed class ExportWizardViewModel : XferWizardViewModel
         {
             count = await connection.EstimatedCountAsync(Database, Collection!, cancellationToken).ConfigureAwait(true) ?? 0;
         }
+        // 条件已经又改了:这个数属于旧条件。
+        cancellationToken.ThrowIfCancellationRequested();
         SetCount(count, known: true);
     }
 
@@ -777,18 +800,22 @@ internal sealed class ExportWizardViewModel : XferWizardViewModel
         UpdateSummaries();
     }
 
-    private async Task LoadSampleAsync()
+    private async Task LoadSampleAsync(CancellationToken cancellationToken = default)
     {
         IMongoCollection<BsonDocument> collection = Workspace.Connection.Collection(Database, Collection!);
         int size = Math.Clamp(Workspace.Connection.Settings.SampleSize, 50, 1000);
         BsonDocument filter = Filter;
-        _sample = await SchemaSampler.SampleAsync(collection, filter, size, CancellationToken.None).ConfigureAwait(true);
+        // 防抖重来时旧的这一趟要作废:慢的 $sample 晚回来,不能拿旧条件的抽样盖掉新条件的。
+        IReadOnlyList<BsonDocument> sample = await SchemaSampler.SampleAsync(collection, filter, size, cancellationToken).ConfigureAwait(true);
         IFindFluent<BsonDocument, BsonDocument> head = collection.Find(filter).Limit(PreviewDocuments);
         if (Sort is { } sort)
         {
             head = head.Sort(sort);
         }
-        _head = await head.ToListAsync().ConfigureAwait(true);
+        List<BsonDocument> first = await head.ToListAsync(cancellationToken).ConfigureAwait(true);
+        cancellationToken.ThrowIfCancellationRequested();
+        _sample = sample;
+        _head = first;
         RebuildFields();
         RefreshPreview();
         UpdateEstimate();
@@ -821,7 +848,7 @@ internal sealed class ExportWizardViewModel : XferWizardViewModel
             {
                 await Task.Delay(400, token).ConfigureAwait(true);
                 await RefreshCountAsync(token).ConfigureAwait(true);
-                await LoadSampleAsync().ConfigureAwait(true);
+                await LoadSampleAsync(token).ConfigureAwait(true);
             }
             catch (OperationCanceledException)
             {

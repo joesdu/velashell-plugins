@@ -179,10 +179,12 @@ internal sealed partial class MongoWorkspaceViewModel
         }
         CloseTabsWhere(t => ReferenceEquals(t, stateTab));
         _ = await AttachAsync(entry, link, quiet).ConfigureAwait(true);
-        entry.Profile.LastConnectedAt = DateTimeOffset.Now;
+        DateTimeOffset connectedAt = DateTimeOffset.Now;
+        entry.Profile.LastConnectedAt = connectedAt;
         try
         {
-            await Profiles.SaveAsync(entry.Profile, null).ConfigureAwait(true);
+            // 只回写这一个字段:整条存回去会拿内存里的旧副本盖掉对话框刚保存的修改。
+            _ = await Profiles.TouchLastConnectedAsync(entry.Profile.Id, connectedAt).ConfigureAwait(true);
         }
         catch (Exception ex)
         {

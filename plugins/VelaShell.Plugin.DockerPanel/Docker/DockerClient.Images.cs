@@ -76,7 +76,7 @@ public sealed partial class DockerClient
     /// <param name="cancellationToken">取消令牌。</param>
     public Task<PruneReport> PruneImagesAsync(bool danglingOnly, CancellationToken cancellationToken = default) =>
         PostJsonAsync<PruneReport>("/images/prune" + Query(("filters", Filters(("dangling", danglingOnly ? "true" : "false")))),
-            null, cancellationToken);
+            null, NoTimeout, cancellationToken);
 
     /// <summary>
     /// 把一个或多个镜像导出成 tar 流(<c>docker save</c>)。
@@ -94,15 +94,26 @@ public sealed partial class DockerClient
         HttpResponseMessage response;
         try
         {
-            response = await _http.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-                                  .ConfigureAwait(false);
+            response = await _streamHttp.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                                        .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             throw Unreachable(ex);
         }
-        await EnsureSuccessAsync(response, path, cancellationToken).ConfigureAwait(false);
-        return await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await EnsureSuccessAsync(response, path, cancellationToken).ConfigureAwait(false);
+            // 响应的生命周期钉在交出去的流上:调用方释放流,连接才回池。
+            return new ResponseOwningStream(response,
+                await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false));
+        }
+        catch
+        {
+            // 失败时没有人会再拿到这条响应 —— 不在这里释放,它占着的那条隧道就漏了。
+            response.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -140,8 +151,9 @@ public sealed partial class DockerClient
         HttpResponseMessage response;
         try
         {
-            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-                                  .ConfigureAwait(false);
+            // 拉取 / 推送 / 导入能跑几分钟,走长连接池,不占短请求的位子。
+            response = await _streamHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                                        .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

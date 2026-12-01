@@ -96,8 +96,11 @@ internal static class SchemaSampler
                 cancellationToken).ConfigureAwait(false);
             return await cursor.ToListAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (MongoCommandException)
+        catch (MongoServerException)
         {
+            // MongoServerException 而不只是 MongoCommandException:$sample 超时报的是 MongoExecutionTimeoutException,
+            // 它不是命令异常 —— 只接命令异常的话,文档里说的"退回 find().limit()"在最常见的超时情形下根本不会发生。
+            // 取消不在此列(OperationCanceledException 不是服务器异常),照常往外抛。
             return await collection.Find(filter ?? []).Limit(size).ToListAsync(cancellationToken).ConfigureAwait(false);
         }
     }

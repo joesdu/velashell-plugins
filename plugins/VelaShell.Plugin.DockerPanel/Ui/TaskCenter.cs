@@ -233,7 +233,16 @@ public sealed class TaskCenter : ObservableObject
         }
     }
 
-    private void RaiseSummary() => Ui.Post(() =>
+    /// <summary>
+    /// 汇总通知压到每 100ms 最多一次。
+    /// <para>
+    /// 每个任务的**每一次**属性变化都会走到这里 —— 拉镜像时进度一秒变几十次,
+    /// 而每次要通知六个计算属性,其中两个还要把全部任务扫一遍。顶栏那枚小环一秒刷新十次足够了。
+    /// </para>
+    /// </summary>
+    private void RaiseSummary() => SummaryThrottle.Request();
+
+    private UiThrottle SummaryThrottle => field ??= new(() =>
         OnPropertiesChanged(nameof(RunningCount), nameof(FinishedCount), nameof(HasRunning),
             nameof(OverallProgress), nameof(IndicatorText), nameof(IndicatorPercent)));
 }
@@ -247,12 +256,16 @@ public sealed class TaskCenter : ObservableObject
 /// </summary>
 public sealed class PullAggregator
 {
+    // 帧在读流的线程上进来,界面在 UI 线程上读 —— 两边同时碰一个 Dictionary,
+    // 枚举到一半被改就是 InvalidOperationException(或者更糟:静默读到撕裂的状态)。
+    // 每帧的工作量很小,一把锁足够。
+    private readonly Lock _gate = new();
     private readonly Dictionary<string, LayerState> _layers = [];
 
     /// <summary>层的状态。</summary>
     private sealed record LayerState(string Status, long Current, long Total);
 
-    /// <summary>吃进一帧。</summary>
+    /// <summary>吃进一帧。可以从任何线程调用。</summary>
     public void Accept(PullProgressFrame frame)
     {
         if (string.IsNullOrEmpty(frame.Id))
@@ -263,42 +276,63 @@ public sealed class PullAggregator
         long current = frame.ProgressDetail?.Current ?? 0;
         long total = frame.ProgressDetail?.Total ?? 0;
         string status = frame.Status ?? "";
-        // "Pull complete" / "Already exists" 之后不再有字节明细,
-        // 但它们已经算 100% —— 沿用上一次拿到的 total,免得进度条在最后一刻回退。
-        if (_layers.TryGetValue(frame.Id, out LayerState? previous))
+        lock (_gate)
         {
-            if (total == 0)
+            // "Pull complete" / "Already exists" 之后不再有字节明细,
+            // 但它们已经算 100% —— 沿用上一次拿到的 total,免得进度条在最后一刻回退。
+            if (_layers.TryGetValue(frame.Id, out LayerState? previous))
             {
-                total = previous.Total;
+                if (total == 0)
+                {
+                    total = previous.Total;
+                }
+                if (IsComplete(status))
+                {
+                    current = total;
+                }
             }
-            if (IsComplete(status))
-            {
-                current = total;
-            }
+            _layers[frame.Id] = new(status, current, total);
         }
-        _layers[frame.Id] = new(status, current, total);
+    }
+
+    /// <summary>当前各层的一份拷贝(在锁里取,出了锁随便枚举)。</summary>
+    private LayerState[] Layers()
+    {
+        lock (_gate)
+        {
+            return [.. _layers.Values];
+        }
     }
 
     /// <summary>层总数。</summary>
-    public int LayerCount => _layers.Count;
+    public int LayerCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _layers.Count;
+            }
+        }
+    }
 
     /// <summary>已经完成的层数(含复用)。</summary>
-    public int CompletedLayers => _layers.Values.Count(static l => IsComplete(l.Status));
+    public int CompletedLayers => Layers().Count(static l => IsComplete(l.Status));
 
     /// <summary>复用(本地已有)的层数。</summary>
-    public int ReusedLayers => _layers.Values.Count(static l =>
+    public int ReusedLayers => Layers().Count(static l =>
         l.Status.Contains("Already exists", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>正在下载或解压的层数。</summary>
-    public int ActiveLayers => _layers.Values.Count(static l =>
+    public int ActiveLayers => Layers().Count(static l =>
         l.Status.StartsWith("Downloading", StringComparison.OrdinalIgnoreCase) ||
         l.Status.StartsWith("Extracting", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>已下载字节。</summary>
-    public long CurrentBytes => _layers.Values.Sum(static l => l.Current);
+    public long CurrentBytes => Layers().Sum(static l => l.Current);
 
     /// <summary>总字节(只统计报了 total 的层)。</summary>
-    public long TotalBytes => _layers.Values.Sum(static l => l.Total);
+    public long TotalBytes => Layers().Sum(static l => l.Total);
 
     /// <summary>
     /// 总进度 0–1。
@@ -328,8 +362,19 @@ public sealed class PullAggregator
                 : $"完成 {CompletedLayers} / {LayerCount} 层 · 复用 {ReusedLayers} 层";
 
     /// <summary>逐层快照,给对话框里的层列表用。</summary>
-    public IReadOnlyList<(string Id, string Status, double Progress, string SizeText)> Snapshot() =>
-        [.. _layers.Select(static kv => (
+    public IReadOnlyList<(string Id, string Status, double Progress, string SizeText)> Snapshot()
+    {
+        KeyValuePair<string, LayerState>[] layers;
+        lock (_gate)
+        {
+            layers = [.. _layers];
+        }
+        return Project(layers);
+    }
+
+    private static IReadOnlyList<(string Id, string Status, double Progress, string SizeText)> Project(
+        KeyValuePair<string, LayerState>[] layers) =>
+        [.. layers.Select(static kv => (
             Id: kv.Key,
             kv.Value.Status,
             Progress: kv.Value.Total > 0 ? Math.Clamp((double)kv.Value.Current / kv.Value.Total, 0, 1) : IsComplete(kv.Value.Status) ? 1d : 0d,

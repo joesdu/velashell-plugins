@@ -13,7 +13,11 @@ namespace VelaShell.Plugin.Mongo.Core;
 /// </para>
 /// </summary>
 /// <param name="trustedThumbprint">用户此前确认信任的指纹;为空表示还没信任过。</param>
-internal sealed class TlsTrust(string? trustedThumbprint)
+/// <param name="tunnelTargetHost">
+/// 经 SSH 跳板时的真实目标主机。驱动连的是本机回环,系统校验必报 <see cref="SslPolicyErrors.RemoteCertificateNameMismatch" />;
+/// 这时改由这里拿证书的 SAN / CN 对真实主机核对,对上了才把这一条错误抹掉。不走跳板为 <see langword="null" />。
+/// </param>
+internal sealed class TlsTrust(string? trustedThumbprint, string? tunnelTargetHost = null)
 {
     /// <summary>最近一次校验失败时看到的证书;没失败过为 <see langword="null" />。</summary>
     public X509Certificate2? SeenCertificate { get; private set; }
@@ -40,6 +44,15 @@ internal sealed class TlsTrust(string? trustedThumbprint)
         }
         X509Certificate2 typed = certificate as X509Certificate2
                                  ?? X509CertificateLoader.LoadCertificate(certificate.GetRawCertData());
+        if ((errors & SslPolicyErrors.RemoteCertificateNameMismatch) != 0 && MatchesTunnelTarget(typed))
+        {
+            // 名字不匹配只是因为驱动连的是 127.0.0.1;证书确实是发给真实目标的,这一条不算错。
+            errors &= ~SslPolicyErrors.RemoteCertificateNameMismatch;
+            if (errors == SslPolicyErrors.None)
+            {
+                return true;
+            }
+        }
         if (!string.IsNullOrEmpty(trustedThumbprint)
             && string.Equals(typed.Thumbprint, trustedThumbprint, StringComparison.OrdinalIgnoreCase))
         {
@@ -60,5 +73,22 @@ internal sealed class TlsTrust(string? trustedThumbprint)
         SeenCertificate = typed;
         PolicyErrors = errors;
         return false;
+    }
+
+    /// <summary>证书的 SAN(没有 SAN 时退回 CN)覆盖跳板后面的真实主机。</summary>
+    private bool MatchesTunnelTarget(X509Certificate2 certificate)
+    {
+        if (string.IsNullOrWhiteSpace(tunnelTargetHost))
+        {
+            return false;
+        }
+        try
+        {
+            return certificate.MatchesHostname(tunnelTargetHost.Trim().Trim('[', ']'));
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
     }
 }

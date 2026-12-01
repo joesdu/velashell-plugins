@@ -234,6 +234,12 @@ public sealed partial class Loc
         ("Imp_OpenReport", "Show error report", "打开错误报告"),
         ("Imp_NotWritten", "Not written: the ordered batch stopped at row {0}", "未写入:ordered 批次在第 {0} 行出错后停止"),
         ("Imp_Stop", "Stop import", "停止导入"),
+        ("Imp_StopTitle", "Stop the import?", "停止导入?"),
+        ("Imp_StopBody", "Rows already written stay in the collection; the batch being written may or may not be committed. A stopped import can't be resumed — the error report and backup written so far are kept.",
+            "已写入的行留在集合里;正在写的那一批可能写进去、也可能没有。停止后不能接着导 —— 已写出的错误报告与备份会保留。"),
+        ("Imp_FailedPartial", "Import failed: {0} — {1} inserted and {2} updated before the failure", "导入失败:{0} —— 失败前已新增 {1}、更新 {2}"),
+        ("Imp_BackupFile", "Backup of overwritten documents", "覆盖前备份"),
+        ("Imp_OpenBackup", "Show backup", "打开备份"),
         ("Imp_SaveProfile", "Save as import profile", "保存为导入配置"),
 
         // ── 数据传输(设计稿 21) ──

@@ -232,27 +232,57 @@ internal static partial class ImportValues
         }
     }
 
-    /// <summary>去掉引号、千分位、货币符号与空白(<c>"1,580.00"</c> → <c>1580.00</c>)。</summary>
+    /// <summary>
+    /// 去掉引号、千分位、货币符号与空白(<c>"1,580.00"</c> → <c>1580.00</c>)。
+    /// 分组符只在**合法的千分位**里才去掉(同一种分组符、首段 1–3 位、其后每段恰好 3 位、小数点在最后一段之后):
+    /// <c>"1,5"</c> 很可能是小数逗号写法的 1.5,悄悄变成 15 是错数,宁可报错 —— 返回空串,调用方按解析失败处理。
+    /// </summary>
     internal static string CleanNumber(string text, out bool grouping)
     {
         grouping = false;
-        string t = text.Trim().Trim('"', '\'', '“', '”').Trim();
-        var builder = new System.Text.StringBuilder(t.Length);
+        // 先去货币符号再修边:"¥ 1,580" 里符号后的空格不是分组符。
+        string t = new string([.. text.Where(static c => c is not ('¥' or '￥' or '$' or '€' or '£'))])
+            .Trim().Trim('"', '\'', '“', '”').Trim();
+        char? separator = null;
         foreach (char c in t)
         {
-            switch (c)
+            // 逗号、下划线、空格、不换行空格、细空格、窄不换行空格。
+            if (c is ',' or '_' or ' ' or (char)0xA0 or (char)0x2009 or (char)0x202F)
             {
-                case ',' or '_' or ' ' or ' ' or ' ':
-                    grouping = true;
-                    break;
-                case '¥' or '￥' or '$' or '€' or '£':
-                    break;
-                default:
-                    _ = builder.Append(c);
-                    break;
+                if (separator is { } seen && seen != c)
+                {
+                    return "";
+                }
+                separator = c;
+                grouping = true;
             }
         }
-        return builder.ToString();
+        string kept = t;
+        if (separator is not { } sep)
+        {
+            return kept;
+        }
+        if (!ValidGrouping(kept, sep))
+        {
+            return "";
+        }
+        return kept.Replace(sep.ToString(), "", StringComparison.Ordinal);
+    }
+
+    /// <summary><c>^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$</c>(逗号换成实际用的那一个分组符)。</summary>
+    private static bool ValidGrouping(string text, char separator)
+    {
+        int start = text.Length > 0 && text[0] is '+' or '-' ? 1 : 0;
+        int dot = text.IndexOf('.', start);
+        string integer = dot < 0 ? text[start..] : text[start..dot];
+        if (dot >= 0 && (dot == text.Length - 1 || !text[(dot + 1)..].All(char.IsAsciiDigit)))
+        {
+            return false;
+        }
+        string[] groups = integer.Split(separator);
+        return groups.Length >= 2
+               && groups[0].Length is >= 1 and <= 3 && groups[0].All(char.IsAsciiDigit)
+               && groups.Skip(1).All(static g => g.Length == 3 && g.All(char.IsAsciiDigit));
     }
 
     /// <summary>

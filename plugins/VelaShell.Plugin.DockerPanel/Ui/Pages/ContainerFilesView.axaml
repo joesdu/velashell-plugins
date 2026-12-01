@@ -231,7 +231,7 @@
       <!-- 正文:编辑态是可写的 TextBox,差异态是逐行标记的只读列表 -->
       <Border Classes="terminal">
         <Grid>
-          <TextBox Name="Editor" IsVisible="{Binding EditMode}"
+          <TextBox Name="Editor" IsVisible="{Binding EditMode}" IsReadOnly="{Binding IsReadOnly}"
                    Text="{Binding EditorText}" AcceptsReturn="True" AcceptsTab="True"
                    Background="Transparent" BorderThickness="0" Padding="12,8"
                    FontFamily="{DynamicResource VelaUiMonoFont}" FontSize="{DynamicResource VelaFontSize11}"

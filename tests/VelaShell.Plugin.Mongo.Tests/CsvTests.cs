@@ -138,8 +138,8 @@ public sealed class CsvTests
         Assert.IsTrue(reader.TryRead(out string[] header));
         Assert.AreEqual("id,orderNo,customer.name,customer.level,total,createdAt,items,note", string.Join(",", header));
         Assert.IsTrue(reader.TryRead(out string[] cells));
-        string local = created.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
-        Assert.AreSequenceEqual(["66f5c2a1b04e1c3a5d7e9f01", "SO2609-10400", "陈立", "VIP", "1299.50", local], cells[..6]);
+        // 默认无损:Decimal128 原样全精度,日期 ISO 8601 UTC(本地时间 / 保留两位要在字段表里显式选)。
+        Assert.AreSequenceEqual(["66f5c2a1b04e1c3a5d7e9f01", "SO2609-10400", "陈立", "VIP", "1299.5", "2026-09-27T07:00:00Z"], cells[..6]);
         BsonArray items = MongoDB.Bson.Serialization.BsonSerializer.Deserialize<BsonArray>(cells[6]);
         Assert.AreEqual(doc["items"], items, "arrays are written as JSON strings that parse back to the same value");
         Assert.AreEqual("", cells[7], "null is left empty by default");

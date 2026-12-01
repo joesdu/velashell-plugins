@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using MongoDB.Bson;
@@ -89,7 +90,10 @@ internal sealed partial class MongoConnection : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
-        TlsTrust? trust = settings.UseTls || settings.Topology != MongoTopology.Hosts ? new(settings.TrustedThumbprint) : null;
+        // 经隧道时驱动连的是 127.0.0.1,证书上的名字永远对不上:把真实目标交给 TlsTrust 自己核对。
+        TlsTrust? trust = settings.UseTls || settings.Topology != MongoTopology.Hosts
+            ? new(settings.TrustedThumbprint, request.Tunnel?.TargetHost)
+            : null;
         MongoClientSettings clientSettings = BuildSettings(request, settings, trust);
         var client = new MongoClient(clientSettings);
         string endpoint = DescribeEndpoint(request, settings);
@@ -148,18 +152,25 @@ internal sealed partial class MongoConnection : IAsyncDisposable
     internal static MongoClientSettings BuildSettings(WorkspaceConnectRequest request, MongoSettings settings, TlsTrust? trust)
     {
         MongoClientSettings client;
+        HashSet<string> uriOptions = [];
         switch (settings.Topology)
         {
             case MongoTopology.Uri:
                 {
                     // URI 写在"主机"那一栏里。凭据可以在 URI 里,也可以填在用户名/密码两栏 ——
                     // 后者优先:那两栏的密码是宿主加密落盘的,URI 里的密码是明文。
-                    var url = new MongoUrlBuilder(request.Host.Trim());
+                    string uri = request.Host.Trim();
+                    var url = new MongoUrlBuilder(uri);
+                    uriOptions = UriOptionNames(uri);
                     if (request.Tunnel is not null)
                     {
-                        // 走隧道时宿主把主机改写成了本地端点 —— 但 URI 模式下"主机"一栏是整条串,
-                        // 宿主改写的是它解析出来的第一台。这里按宿主给的端点直连那一台。
-                        url.Server = new(request.Host, request.Port);
+                        // 走隧道时"主机"一栏仍是整条连接串(SshTunnel.RewriteTo 不动它),本地转发端口在 Port 上:
+                        // 解析原串,把服务器换成回环上的转发端口并直连 —— 其余成员的真实地址经隧道够不着。
+                        if (url.Scheme == ConnectionStringScheme.MongoDBPlusSrv)
+                        {
+                            throw new NotSupportedException("mongodb+srv:// cannot be forwarded through an SSH jump host.");
+                        }
+                        url.Server = new(IPAddress.Loopback.ToString(), request.Port);
                         url.DirectConnection = true;
                     }
                     if (!string.IsNullOrEmpty(request.Username))
@@ -188,8 +199,8 @@ internal sealed partial class MongoConnection : IAsyncDisposable
             default:
                 {
                     client = new MongoClientSettings();
-                    var servers = new List<MongoServerAddress> { new(request.Host.Trim(), request.Port) };
                     bool tunneled = request.Tunnel is not null;
+                    var servers = new List<MongoServerAddress> { new(tunneled ? IPAddress.Loopback.ToString() : request.Host.Trim(), request.Port) };
                     if (!tunneled)
                     {
                         foreach (string extra in settings.AdditionalHosts)
@@ -211,12 +222,30 @@ internal sealed partial class MongoConnection : IAsyncDisposable
                 }
         }
 
-        client.ApplicationName = settings.AppName;
-        client.ConnectTimeout = TimeSpan.FromMilliseconds(settings.ConnectTimeoutMs);
-        client.ServerSelectionTimeout = TimeSpan.FromMilliseconds(settings.ConnectTimeoutMs);
-        client.ReadPreference = ParseReadPreference(settings.ReadPreference);
+        // URI 形态:连接串里写了的选项以连接串为准,只有用户在表单里显式改过(键在)才覆盖 ——
+        // 否则预览(ConnectionProbe.Preview,照 URI 画)与实际行为对不上。
+        bool fromUri = settings.Topology == MongoTopology.Uri;
+        if (!fromUri || settings.AppNameSet || client.ApplicationName is null)
+        {
+            client.ApplicationName = settings.AppName;
+        }
+        if (!fromUri || settings.ConnectTimeoutSet || !uriOptions.Contains("connecttimeoutms"))
+        {
+            client.ConnectTimeout = TimeSpan.FromMilliseconds(settings.ConnectTimeoutMs);
+        }
+        if (!fromUri || settings.ConnectTimeoutSet || !uriOptions.Contains("serverselectiontimeoutms"))
+        {
+            client.ServerSelectionTimeout = TimeSpan.FromMilliseconds(settings.ConnectTimeoutMs);
+        }
+        if (!fromUri || settings.ReadPreferenceSet)
+        {
+            client.ReadPreference = ParseReadPreference(settings.ReadPreference);
+        }
         // 压缩:服务器不支持的会在握手时被协商掉,写上没有坏处 —— 远端大结果集上能省一大半带宽。
-        client.Compressors = [new(CompressorType.ZStandard), new(CompressorType.Snappy), new(CompressorType.Zlib)];
+        if (!fromUri || client.Compressors is not { Count: > 0 })
+        {
+            client.Compressors = [new(CompressorType.ZStandard), new(CompressorType.Snappy), new(CompressorType.Zlib)];
+        }
 
         bool tls = settings.UseTls || client.UseTls;
         if (tls)
@@ -262,6 +291,23 @@ internal sealed partial class MongoConnection : IAsyncDisposable
                 new MongoCredential(mechanism, identity, new PasswordEvidence(request.Password)),
             _ => MongoCredential.CreateCredential(source, request.Username, request.Password)
         };
+    }
+
+    /// <summary>连接串里写了哪些选项(小写名;<c>?a=1&amp;b=2</c> 与 <c>;</c> 分隔都认)。</summary>
+    internal static HashSet<string> UriOptionNames(string uri)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        int query = uri.IndexOf('?', StringComparison.Ordinal);
+        if (query < 0)
+        {
+            return names;
+        }
+        foreach (string pair in uri[(query + 1)..].Split(['&', ';'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = pair.IndexOf('=', StringComparison.Ordinal);
+            _ = names.Add(Uri.UnescapeDataString(eq < 0 ? pair : pair[..eq]).Trim().ToLowerInvariant());
+        }
+        return names;
     }
 
     internal static MongoServerAddress ParseAddress(string text)

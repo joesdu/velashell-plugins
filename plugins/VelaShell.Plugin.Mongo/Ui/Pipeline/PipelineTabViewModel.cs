@@ -680,10 +680,24 @@ internal sealed class PipelineTabViewModel : WorkspaceTab
 
     private void ScheduleTextSync()
     {
-        _textDebounce?.Cancel();
+        Retire(_textDebounce);
         var cts = new CancellationTokenSource();
         _textDebounce = cts;
         _ = SyncTextLaterAsync(cts.Token);
+    }
+
+    /// <summary>
+    /// 换下一个防抖令牌:先取消(等着的 <c>Task.Delay</c> 随之结束)再释放 —— 每敲一个字换一个,
+    /// 不释放的话每个都挂着一份等待句柄,等终结器来收。
+    /// </summary>
+    private static void Retire(CancellationTokenSource? cts)
+    {
+        if (cts is null)
+        {
+            return;
+        }
+        cts.Cancel();
+        cts.Dispose();
     }
 
     private async Task SyncTextLaterAsync(CancellationToken cancellationToken)
@@ -761,7 +775,7 @@ internal sealed class PipelineTabViewModel : WorkspaceTab
 
     private void SchedulePreview(bool immediate = false)
     {
-        _previewDebounce?.Cancel();
+        Retire(_previewDebounce);
         var cts = new CancellationTokenSource();
         _previewDebounce = cts;
         _ = PreviewLaterAsync(immediate ? TimeSpan.Zero : TimeSpan.FromMilliseconds(400), cts.Token);
@@ -829,7 +843,10 @@ internal sealed class PipelineTabViewModel : WorkspaceTab
             if (ReferenceEquals(_previewRun, cts))
             {
                 IsPreviewing = false;
+                _previewRun = null;
             }
+            // 驱动用完了这个令牌才释放(被下一次顶掉的那份也在这里释放)。
+            cts.Dispose();
         }
     }
 
@@ -967,6 +984,7 @@ internal sealed class PipelineTabViewModel : WorkspaceTab
             {
                 _runCts = null;
             }
+            cts.Dispose();
             IsRunning = false;
             RaisePropertyChanged(nameof(ResultSummary));
         }

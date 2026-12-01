@@ -203,7 +203,8 @@ public static partial class BsonText
                 _ = b.Append("NumberLong(\"").Append(value.AsInt64.ToString(CultureInfo.InvariantCulture)).Append("\")");
                 return;
             case BsonType.Double:
-                _ = b.Append(FormatDouble(value.AsDouble, forceDecimalPoint: false));
+                // 整数值的 double 必须写成 5.0:写成 5 解析回来就成了 Int32 —— 文档编辑器里没动过的字段会被悄悄改类型。
+                _ = b.Append(FormatDouble(value.AsDouble, forceDecimalPoint: true));
                 return;
             case BsonType.Decimal128:
                 _ = b.Append("NumberDecimal(\"").Append(value.AsDecimal128).Append("\")");
@@ -212,6 +213,12 @@ public static partial class BsonText
                 _ = b.Append(value.AsBoolean ? "true" : "false");
                 return;
             case BsonType.DateTime:
+                if (!IsRepresentableDate(value.AsBsonDateTime.MillisecondsSinceEpoch))
+                {
+                    // BSON 允许 .NET 表示不了的毫秒值(公元 1 年前 / 9999 年后):退回毫秒构造器,照样能解析回去。
+                    _ = b.Append("new Date(").Append(value.AsBsonDateTime.MillisecondsSinceEpoch.ToString(CultureInfo.InvariantCulture)).Append(')');
+                    return;
+                }
                 _ = b.Append("ISODate(\"").Append(IsoDate(value)).Append("\")");
                 return;
             case BsonType.Null:
@@ -303,10 +310,20 @@ public static partial class BsonText
         return b.ToString();
     }
 
-    /// <summary>ISO 8601 UTC(毫秒精度),与 mongosh 的 <c>ISODate</c> 输出一致。</summary>
+    /// <summary>毫秒值落在 .NET <see cref="DateTimeOffset" /> 能表示的范围里(0001-01-01 至 9999-12-31)。</summary>
+    public static bool IsRepresentableDate(long ms) => ms is >= -62135596800000L and <= 253402300799999L;
+
+    /// <summary>
+    /// ISO 8601 UTC(毫秒精度),与 mongosh 的 <c>ISODate</c> 输出一致。
+    /// 超出 .NET 可表示范围的毫秒值(BSON 允许)原样给毫秒数,不抛。
+    /// </summary>
     public static string IsoDate(BsonValue value)
     {
         long ms = value.AsBsonDateTime.MillisecondsSinceEpoch;
+        if (!IsRepresentableDate(ms))
+        {
+            return ms.ToString(CultureInfo.InvariantCulture);
+        }
         var at = DateTimeOffset.FromUnixTimeMilliseconds(ms);
         return at.UtcDateTime.ToString(at.Millisecond == 0 ? "yyyy-MM-ddTHH:mm:ssZ" : "yyyy-MM-ddTHH:mm:ss.fffZ",
             CultureInfo.InvariantCulture);

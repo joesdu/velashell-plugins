@@ -40,16 +40,18 @@ public sealed class DockerPanelPlugin : IVelaPlugin
     {
         _command?.Dispose();
         _command = null;
+        // 先把字段摘下来再 await:关面板会同步触发 Closed,那边看到字段已空就不会再释放一遍。
+        DockerPanelViewModel? viewModel = _viewModel;
+        _viewModel = null;
         if (_panel is { } panel)
         {
-            await panel.CloseAsync().ConfigureAwait(false);
             _panel = null;
+            await panel.CloseAsync().ConfigureAwait(false);
         }
-        if (_viewModel is { } viewModel)
+        if (viewModel is not null)
         {
             // 事件流、日志流、统计流、隧道 —— 全都挂在这个对象上,它一走远端就干净了。
             await viewModel.DisposeAsync().ConfigureAwait(false);
-            _viewModel = null;
         }
         // 撤掉挂在宿主 Application 上的资源订阅(见 ActivateAsync)。
         ThemeBrushes.Detach();
@@ -78,22 +80,49 @@ public sealed class DockerPanelPlugin : IVelaPlugin
                 new() { Title = "Docker", Icon = DockerIcon.Panel, DisplayMode = PanelDisplayMode.Document },
                 () => new DockerPanelView(viewModel),
                 context.Shutdown).ConfigureAwait(false);
-            _panel.Closed += async () =>
-            {
-                _panel = null;
-                await viewModel.DisposeAsync();
-                if (ReferenceEquals(_viewModel, viewModel))
-                {
-                    _viewModel = null;
-                }
-            };
+            IPluginPanel panel = _panel;
+            panel.Closed += () => OnPanelClosed(panel, viewModel, context);
             await viewModel.InitializeAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             context.Log.Error($"failed to open the docker panel: {ex.Message}");
-            await viewModel.DisposeAsync().ConfigureAwait(false);
+            if (ReferenceEquals(_viewModel, viewModel))
+            {
+                _viewModel = null;
+                await viewModel.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 面板被用户关掉。
+    /// <para>
+    /// 事件处理器只能是 <c>void</c>,所以这里自己兜住一切:<c>async void</c> 里漏出去的异常
+    /// 会直接打到宿主的同步上下文上,把整个 VelaShell 带走。
+    /// 释放权只归"把 <see cref="_viewModel" /> 从这个实例摘下来"的那一方 ——
+    /// 停用路径先摘了,这里就什么都不做,不会出现两条路径并发释放同一个对象。
+    /// </para>
+    /// </summary>
+    private async void OnPanelClosed(IPluginPanel panel, DockerPanelViewModel viewModel, IPluginContext context)
+    {
+        try
+        {
+            if (ReferenceEquals(_panel, panel))
+            {
+                _panel = null;
+            }
+            if (!ReferenceEquals(_viewModel, viewModel))
+            {
+                return;
+            }
+            // 先摘字段、后 await:释放期间再次触发的停用不会再拿到它。
             _viewModel = null;
+            await viewModel.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            context.Log.Error($"failed to dispose the docker panel: {ex.Message}");
         }
     }
 }

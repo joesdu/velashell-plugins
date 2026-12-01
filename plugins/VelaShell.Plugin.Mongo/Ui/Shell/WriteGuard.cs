@@ -1,3 +1,4 @@
+using Avalonia.Threading;
 using VelaShell.Plugin.Mongo.Core;
 
 namespace VelaShell.Plugin.Mongo.Ui;
@@ -13,6 +14,7 @@ namespace VelaShell.Plugin.Mongo.Ui;
 internal sealed class WriteGuard : ObservableObject
 {
     private bool _isReadOnly;
+    private DispatcherTimer? _relockTimer;
 
     /// <summary>按连接设置与探到的权限初始化。</summary>
     /// <param name="settings">连接设置。</param>
@@ -32,17 +34,76 @@ internal sealed class WriteGuard : ObservableObject
     /// <summary>是不是生产连接。</summary>
     public bool IsProduction => Environment == MongoEnvironment.Production;
 
-    /// <summary>只读模式(工具栏「读写」开关)。</summary>
+    /// <summary>只读模式(工具栏「读写」开关)。手动拨一下就作废限时解锁的计时(锁回去了,或改成了一直开着)。</summary>
     public bool IsReadOnly
     {
         get => _isReadOnly;
         set
         {
-            if (SetProperty(ref _isReadOnly, value))
+            StopRelockTimer();
+            SetReadOnly(value);
+        }
+    }
+
+    /// <summary>限时解锁到期的时刻;没在限时解锁为 <see langword="null" />。</summary>
+    public DateTimeOffset? UnlockedUntil { get; private set; }
+
+    /// <summary>限时解锁到期、自动恢复了只读(外壳据此提示一句)。</summary>
+    public event Action? Relocked;
+
+    /// <summary>
+    /// 限时解锁:关掉只读,<paramref name="duration" /> 之后自动恢复。计时挂在护栏上(一条连接一个),
+    /// 而不是挂在点了「解锁」的那个标签页上 —— 标签页关了,连接照样可写,计时却跟着标签页没了,
+    /// "15 分钟"就成了"一直开着"。
+    /// </summary>
+    /// <param name="duration">解锁多久。</param>
+    public void UnlockFor(TimeSpan duration)
+    {
+        StopRelockTimer();
+        SetReadOnly(false);
+        var timer = new DispatcherTimer { Interval = duration };
+        timer.Tick += (_, _) => Relock();
+        _relockTimer = timer;
+        UnlockedUntil = DateTimeOffset.Now + duration;
+        timer.Start();
+    }
+
+    /// <summary>连接断开:停掉计时(护栏随会话一起作废)。</summary>
+    public void Dispose() => StopRelockTimer();
+
+    private void Relock()
+    {
+        StopRelockTimer();
+        if (!_isReadOnly)
+        {
+            SetReadOnly(true);
+            Relocked?.Invoke();
+        }
+    }
+
+    private void StopRelockTimer()
+    {
+        if (_relockTimer is { } timer)
+        {
+            if (Dispatcher.UIThread.CheckAccess())
             {
-                RaisePropertyChanged(nameof(IsWritable));
-                Changed?.Invoke();
+                timer.Stop();
             }
+            else
+            {
+                Dispatcher.UIThread.Post(timer.Stop);
+            }
+        }
+        _relockTimer = null;
+        UnlockedUntil = null;
+    }
+
+    private void SetReadOnly(bool value)
+    {
+        if (SetProperty(ref _isReadOnly, value, nameof(IsReadOnly)))
+        {
+            RaisePropertyChanged(nameof(IsWritable));
+            Changed?.Invoke();
         }
     }
 

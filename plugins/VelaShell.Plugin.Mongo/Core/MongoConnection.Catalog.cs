@@ -35,17 +35,78 @@ internal sealed partial class MongoConnection
         return [.. list.OrderBy(static d => d.IsSystem ? 0 : 1).ThenBy(static d => d.Name, StringComparer.Ordinal)];
     }
 
-    /// <summary>列出一个库里的集合与视图(含 <c>options</c>)。</summary>
+    /// <summary>
+    /// 列出一个库里的集合与视图(含 <c>options</c>)。
+    /// 只授了集合级权限的用户(<c>{ db: "shop", collection: "orders" }</c> 上的 find)没有库级的 <c>listCollections</c>,
+    /// 完整列表会报 Unauthorized;那时退回 <c>nameOnly + authorizedCollections</c> —— 服务器只回他有权限的集合(没有 options)。
+    /// </summary>
     public async Task<IReadOnlyList<CollectionInfo>> ListCollectionsAsync(string database, CancellationToken cancellationToken = default)
     {
-        using IAsyncCursor<BsonDocument> cursor = await Database(database)
-            .ListCollectionsAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
-        List<BsonDocument> raw = await cursor.ToListAsync(cancellationToken).ConfigureAwait(false);
+        List<BsonDocument> raw;
+        try
+        {
+            using IAsyncCursor<BsonDocument> cursor = await Database(database)
+                .ListCollectionsAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+            raw = await cursor.ToListAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (MongoCommandException ex) when (IsUnauthorized(ex))
+        {
+            raw = await ListAuthorizedCollectionsAsync(database, cancellationToken).ConfigureAwait(false);
+        }
         return
         [
             .. raw.Select(doc => ToCollectionInfo(database, doc))
                 .OrderBy(static c => c.Name, StringComparer.Ordinal)
         ];
+    }
+
+    /// <summary>Unauthorized(13)。</summary>
+    internal static bool IsUnauthorized(MongoCommandException ex) => ex.Code == 13 || ex.CodeName == "Unauthorized";
+
+    /// <summary><c>{ listCollections: 1, nameOnly: true, authorizedCollections: true }</c>,把游标取完。</summary>
+    private async Task<List<BsonDocument>> ListAuthorizedCollectionsAsync(string database, CancellationToken cancellationToken)
+    {
+        BsonDocument reply = await RunCommandAsync(database, new BsonDocument
+        {
+            { "listCollections", 1 },
+            { "nameOnly", true },
+            { "authorizedCollections", true },
+            { "cursor", new BsonDocument() }
+        }, cancellationToken).ConfigureAwait(false);
+        var list = new List<BsonDocument>();
+        BsonDocument cursor = reply.GetValue("cursor", new BsonDocument()).AsBsonDocument;
+        list.AddRange(cursor.GetValue("firstBatch", new BsonArray()).AsBsonArray.OfType<BsonDocument>());
+        long id = cursor.GetValue("id", 0L).ToInt64();
+        string collectionName = cursor.GetValue("ns", $"{database}.$cmd.listCollections").ToString()!;
+        collectionName = collectionName[(collectionName.IndexOf('.', StringComparison.Ordinal) + 1)..];
+        while (id != 0)
+        {
+            BsonDocument more = await RunCommandAsync(database, new BsonDocument { { "getMore", id }, { "collection", collectionName } }, cancellationToken)
+                .ConfigureAwait(false);
+            BsonDocument next = more.GetValue("cursor", new BsonDocument()).AsBsonDocument;
+            list.AddRange(next.GetValue("nextBatch", new BsonArray()).AsBsonArray.OfType<BsonDocument>());
+            id = next.GetValue("id", 0L).ToInt64();
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// 分片集合的分片键(<c>config.collections</c> 里的 <c>key</c>);未分片、不是 mongos 或读不了 config 库时为 <see langword="null" />。
+    /// 索引顾问拿它排除分片键的支撑索引(<see cref="Analysis.IndexAdvisor.Advise" />)。
+    /// </summary>
+    public async Task<BsonDocument?> GetShardKeyAsync(string database, string collection, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            BsonDocument? entry = await Collection("config", "collections")
+                .Find(new BsonDocument("_id", $"{database}.{collection}"))
+                .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+            return entry?.GetValue("key", null) as BsonDocument;
+        }
+        catch (MongoException)
+        {
+            return null;
+        }
     }
 
     internal static CollectionInfo ToCollectionInfo(string database, BsonDocument doc)
@@ -95,8 +156,9 @@ internal sealed partial class MongoConnection
             ];
             using IAsyncCursor<BsonDocument> cursor = await Collection(database, collection)
                 .AggregateAsync<BsonDocument>(pipeline, cancellationToken: cancellationToken).ConfigureAwait(false);
-            BsonDocument? first = await cursor.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
-            storage = first?.GetValue("storageStats", new BsonDocument()).AsBsonDocument ?? [];
+            // mongos 上 $collStats 每个分片回一份:只取第一份会把分片集合的文档数、大小少算成一个分片的量。
+            List<BsonDocument> perShard = await cursor.ToListAsync(cancellationToken).ConfigureAwait(false);
+            storage = MergeShardStorage(perShard);
         }
         catch (MongoCommandException)
         {
@@ -132,6 +194,52 @@ internal sealed partial class MongoConnection
             Engine = storage.Contains("wiredTiger") ? "WiredTiger" : "WiredTiger",
             Raw = storage
         };
+    }
+
+    /// <summary>可以跨分片相加的量。</summary>
+    private static readonly string[] AdditiveStats = ["count", "size", "storageSize", "totalIndexSize", "totalSize", "freeStorageSize"];
+
+    /// <summary>
+    /// 把 <c>$collStats</c> 的各分片结果并成一份:数量与大小相加,各索引大小按名相加,索引个数取最大,
+    /// 平均文档大小按合计重算。只有一份(未分片)时原样返回;多份时原文里另挂 <c>shards: { 分片名: storageStats }</c>。
+    /// </summary>
+    internal static BsonDocument MergeShardStorage(IReadOnlyList<BsonDocument> perShard)
+    {
+        List<BsonDocument> storages = [.. perShard.Select(static d => d.GetValue("storageStats", new BsonDocument()) as BsonDocument ?? [])];
+        if (storages.Count <= 1)
+        {
+            return storages.Count == 1 ? storages[0] : [];
+        }
+        var merged = new BsonDocument(storages[0].Where(static e => e.Name != "indexSizes"));
+        foreach (string name in AdditiveStats)
+        {
+            if (storages.Any(s => s.Contains(name)))
+            {
+                merged[name] = storages.Sum(s => Number(s, name));
+            }
+        }
+        merged["nindexes"] = storages.Max(static s => Number(s, "nindexes"));
+        long count = Number(merged, "count");
+        merged["avgObjSize"] = count > 0 ? Number(merged, "size") / count : 0;
+        var indexSizes = new BsonDocument();
+        foreach (BsonDocument storage in storages)
+        {
+            if (storage.GetValue("indexSizes", null) is BsonDocument sizes)
+            {
+                foreach (BsonElement element in sizes)
+                {
+                    indexSizes[element.Name] = (indexSizes.TryGetValue(element.Name, out BsonValue seen) ? seen.ToInt64() : 0) + element.Value.ToInt64();
+                }
+            }
+        }
+        merged["indexSizes"] = indexSizes;
+        var shards = new BsonDocument();
+        for (int i = 0; i < perShard.Count; i++)
+        {
+            shards[perShard[i].GetValue("shard", $"shard{i}").ToString()!] = storages[i];
+        }
+        merged["shards"] = shards;
+        return merged;
     }
 
     /// <summary>数据库统计(<c>dbStats</c>)。</summary>

@@ -734,8 +734,39 @@ internal sealed partial class ObjectsTabViewModel
             IMongoDatabase database = Workspace.Connection.Database(Database);
             if (item.Bucket is { } bucket)
             {
-                await database.DropCollectionAsync(bucket.FilesCollection).ConfigureAwait(true);
-                await database.DropCollectionAsync(bucket.ChunksCollection).ConfigureAwait(true);
+                // 一个桶是两个集合、两次独立的 drop:两次都试,哪一半没删掉要说清楚 ——
+                // 只剩 .files 或只剩 .chunks 的半个桶,不说的话用户以为已经删干净了。
+                var failures = new List<(string Collection, Exception Error)>();
+                foreach (string collection in new[] { bucket.FilesCollection, bucket.ChunksCollection })
+                {
+                    try
+                    {
+                        await database.DropCollectionAsync(collection).ConfigureAwait(true);
+                    }
+                    catch (Exception ex) when (ex is MongoException or TimeoutException)
+                    {
+                        failures.Add((collection, ex));
+                    }
+                }
+                if (failures.Count > 0)
+                {
+                    string reason = MongoConnector.Describe(failures[0].Error);
+                    Workspace.Toast(new()
+                    {
+                        Title = failures.Count == 2
+                            ? Loc.Format("Common_Failed", reason)
+                            : Loc.Format("Obj_DropBucketPartial", item.Namespace, $"{Database}.{failures[0].Collection}", reason),
+                        Kind = ToastKind.Error,
+                        Duration = TimeSpan.FromSeconds(10)
+                    });
+                    if (failures.Count < 2)
+                    {
+                        CloseTabsOf(item);
+                        await Workspace.RefreshTreeAsync(Database).ConfigureAwait(true);
+                        await ReloadAsync().ConfigureAwait(true);
+                    }
+                    return;
+                }
             }
             else
             {
@@ -777,7 +808,8 @@ internal sealed partial class ObjectsTabViewModel
                 Message = Loc.Format("Tree_EmptyBody", item.Namespace, BsonText.Grouped(count ?? 0)),
                 ConfirmLabel = Loc["Tree_EmptyConfirm"],
                 IconKey = "Mongo.eraser",
-                TypeToConfirm = Workspace.Guard.ConfirmWrites ? item.Name : null
+                // 与删除同口径:写前确认开着,或集合里有数据,都要手打名称 —— 清空和删除一样回不去。
+                TypeToConfirm = Workspace.Guard.ConfirmWrites || (count ?? 0) > 0 ? item.Name : null
             }).ConfigureAwait(true))
             {
                 return;

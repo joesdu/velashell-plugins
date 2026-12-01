@@ -434,25 +434,57 @@ internal sealed record ProfilerEntryRow(ProfileEntry Entry, ProfilerShapeRow Gro
     public bool MillisWarn => Entry.Plan is SlowPlanKind.CollectionScan or SlowPlanKind.InMemorySort;
 }
 
-/// <summary>当前操作表的一行。</summary>
-/// <param name="OpId">opid 原值(killOp 要原样传回去:单机是整数,mongos 是 <c>shard:opid</c> 字符串)。</param>
-/// <param name="OpIdText">opid 文字。</param>
-/// <param name="Type">类型(<c>query</c> / <c>getmore</c> / <c>update</c> / <c>command</c>)。</param>
-/// <param name="Namespace">命名空间。</param>
-/// <param name="Summary">命令摘要。</param>
-/// <param name="Client">客户端。</param>
-/// <param name="Seconds">已运行秒数。</param>
-/// <param name="Ratio">进度条比例(相对当前最长的那条)。</param>
-internal sealed record ProfilerOpRow(
-    BsonValue OpId,
-    string OpIdText,
-    string Type,
-    string Namespace,
-    string Summary,
-    string Client,
-    double Seconds,
-    double Ratio)
+/// <summary>
+/// 当前操作表的一行。按 opid 原地更新(每 2 秒一次):整表 Clear + Add 会把滚动位置、悬停态打掉,
+/// 用户正要点「终止」时鼠标下面那一行还可能换成了别的操作。
+/// </summary>
+internal sealed class ProfilerOpRow : ObservableObject
 {
+    /// <summary>构造。</summary>
+    /// <param name="opId">opid 原值(killOp 要原样传回去:单机是整数,mongos 是 <c>shard:opid</c> 字符串)。</param>
+    /// <param name="opIdText">opid 文字。</param>
+    /// <param name="type">类型(<c>query</c> / <c>getmore</c> / <c>update</c> / <c>command</c>)。</param>
+    /// <param name="ns">命名空间。</param>
+    /// <param name="summary">命令摘要。</param>
+    /// <param name="client">客户端。</param>
+    /// <param name="seconds">已运行秒数。</param>
+    /// <param name="ratio">进度条比例(相对当前最长的那条)。</param>
+    public ProfilerOpRow(BsonValue opId, string opIdText, string type, string ns, string summary, string client, double seconds, double ratio)
+    {
+        OpId = opId;
+        OpIdText = opIdText;
+        Type = type;
+        Namespace = ns;
+        Summary = summary;
+        Client = client;
+        Seconds = seconds;
+        Ratio = ratio;
+    }
+
+    /// <summary>opid 原值。</summary>
+    public BsonValue OpId { get; }
+
+    /// <summary>opid 文字(行的身份)。</summary>
+    public string OpIdText { get; }
+
+    /// <summary>类型。</summary>
+    public string Type { get; private set; }
+
+    /// <summary>命名空间。</summary>
+    public string Namespace { get; private set; }
+
+    /// <summary>命令摘要。</summary>
+    public string Summary { get; private set; }
+
+    /// <summary>客户端。</summary>
+    public string Client { get; private set; }
+
+    /// <summary>已运行秒数。</summary>
+    public double Seconds { get; private set; }
+
+    /// <summary>进度条比例。</summary>
+    public double Ratio { get; private set; }
+
     /// <summary>运行超过 10 秒(整行淡红 + 红色进度条与按钮)。</summary>
     public bool IsLong => Seconds > 10;
 
@@ -461,4 +493,20 @@ internal sealed record ProfilerOpRow(
 
     /// <summary>进度条颜色令牌。</summary>
     public string BarToken => IsLong ? "VelaError" : "MongoChart1";
+
+    /// <summary>同一个 opid 的新一轮数据:就地改,只通知变了的。</summary>
+    public void Update(ProfilerOpRow fresh)
+    {
+        if (Type != fresh.Type || Namespace != fresh.Namespace || Summary != fresh.Summary || Client != fresh.Client)
+        {
+            Type = fresh.Type;
+            Namespace = fresh.Namespace;
+            Summary = fresh.Summary;
+            Client = fresh.Client;
+            RaisePropertiesChanged(nameof(Type), nameof(Namespace), nameof(Summary), nameof(Client));
+        }
+        Seconds = fresh.Seconds;
+        Ratio = fresh.Ratio;
+        RaisePropertiesChanged(nameof(Seconds), nameof(Ratio), nameof(IsLong), nameof(ElapsedText), nameof(BarToken));
+    }
 }

@@ -78,7 +78,8 @@ public sealed partial class DockerClient
     /// <summary>可写层相对镜像的变更(<c>docker diff</c>)。</summary>
     public async Task<FilesystemChange[]> ChangesAsync(string id, CancellationToken cancellationToken = default)
     {
-        // 没有任何变更时 daemon 返回 JSON null,不是空数组。
+        // 没有任何变更时 daemon 返回 JSON null,不是空数组。错误状态码已由 GetStringAsync 翻成异常,
+        // 不会再把 {"message":"No such container"} 静默当成"没有变更"。
         string body = await GetStringAsync($"/containers/{Uri.EscapeDataString(id)}/changes", cancellationToken).ConfigureAwait(false);
         return DockerJson.TryDeserialize<FilesystemChange[]>(body) ?? [];
     }
@@ -114,13 +115,13 @@ public sealed partial class DockerClient
             ("tag", string.IsNullOrWhiteSpace(tag) ? null : tag),
             ("comment", string.IsNullOrWhiteSpace(comment) ? null : comment),
             ("author", string.IsNullOrWhiteSpace(author) ? null : author),
-            ("pause", pause ? "1" : "0")), null, cancellationToken);
+            ("pause", pause ? "1" : "0")), null, NoTimeout, cancellationToken);
 
     /// <summary>
-    /// 等容器结束并拿退出码。用于"跑一次性容器"的场景。
+    /// 等容器结束并拿退出码。用于"跑一次性容器"的场景。不设时限 —— 容器跑多久就等多久,只认取消令牌。
     /// </summary>
     public Task<WaitResponse> WaitContainerAsync(string id, CancellationToken cancellationToken = default) =>
-        PostJsonAsync<WaitResponse>($"/containers/{Uri.EscapeDataString(id)}/wait", null, cancellationToken);
+        PostJsonAsync<WaitResponse>($"/containers/{Uri.EscapeDataString(id)}/wait", null, NoTimeout, cancellationToken);
 }
 
 /// <summary>等待容器结束的响应。</summary>

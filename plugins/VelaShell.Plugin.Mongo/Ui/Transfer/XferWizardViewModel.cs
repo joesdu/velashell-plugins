@@ -377,7 +377,13 @@ internal abstract class XferWizardViewModel : DialogViewModel
     public void Reopen()
     {
         IsBackground = false;
+        OnReopened();
         Workspace.ShowDialog(this);
+    }
+
+    /// <summary>对话框被叫回来之前(子类撤销 <see cref="OnClosed" /> 里记下的"已关闭")。</summary>
+    protected virtual void OnReopened()
+    {
     }
 
     private void MoveToBackground()
@@ -444,16 +450,16 @@ internal abstract class XferWizardViewModel : DialogViewModel
         {
             if (OperatingSystem.IsWindows())
             {
-                _ = Process.Start(new ProcessStartInfo("explorer.exe", File.Exists(path) ? $"/select,\"{path}\"" : $"\"{path}\"") { UseShellExecute = false });
+                using Process? started = Process.Start(new ProcessStartInfo("explorer.exe", File.Exists(path) ? $"/select,\"{path}\"" : $"\"{path}\"") { UseShellExecute = false });
             }
             else if (OperatingSystem.IsMacOS())
             {
-                _ = Process.Start(new ProcessStartInfo("open", File.Exists(path) ? $"-R \"{path}\"" : $"\"{path}\"") { UseShellExecute = false });
+                using Process? started = Process.Start(new ProcessStartInfo("open", File.Exists(path) ? $"-R \"{path}\"" : $"\"{path}\"") { UseShellExecute = false });
             }
             else
             {
                 string folder = Directory.Exists(path) ? path : Path.GetDirectoryName(path) ?? path;
-                _ = Process.Start(new ProcessStartInfo("xdg-open", $"\"{folder}\"") { UseShellExecute = false });
+                using Process? started = Process.Start(new ProcessStartInfo("xdg-open", $"\"{folder}\"") { UseShellExecute = false });
             }
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)

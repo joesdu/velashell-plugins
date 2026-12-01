@@ -141,12 +141,15 @@ internal sealed record XferField(string Path, IReadOnlyList<BsonKind> Kinds, int
     /// <summary>这个字段默认的换算。</summary>
     public CellConversion DefaultConversion => DefaultConversionFor(Dominant);
 
-    /// <summary>某种类型默认的换算。</summary>
+    /// <summary>
+    /// 某种类型默认的换算。默认一律**无损**:Decimal128 原样全精度(保留两位会把 0.0035 写成 0.00),
+    /// 日期写 ISO 8601 UTC(带毫秒与时区;本地时间不带时区、丢毫秒,下游读回来对不上)。有损的写法留给用户在字段表里显式选。
+    /// </summary>
     public static CellConversion DefaultConversionFor(BsonKind kind) => kind switch
     {
         BsonKind.ObjectId => CellConversion.Hex,
-        BsonKind.Decimal128 => CellConversion.Fixed2,
-        BsonKind.Date => CellConversion.LocalTime,
+        BsonKind.Decimal128 => CellConversion.None,
+        BsonKind.Date => CellConversion.IsoTime,
         BsonKind.Array or BsonKind.Object => CellConversion.Json,
         _ => CellConversion.None
     };

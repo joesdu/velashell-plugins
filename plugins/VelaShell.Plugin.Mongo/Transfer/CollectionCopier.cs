@@ -142,6 +142,10 @@ internal static class CollectionCopier
     /// <param name="log">日志。</param>
     /// <param name="loc">文案表(日志用)。</param>
     /// <param name="cancellationToken">取消令牌。</param>
+    /// <param name="existingNames">
+    /// 整批开始时目标库已有的名字(<see cref="ExistingNamesAsync" /> 列一次,整批共用;这里建了新集合会补进去)。
+    /// 不给就逐个按名字问服务器。
+    /// </param>
     public static async Task<XferOutcome> CopyAsync(
         MongoConnection source,
         string sourceDb,
@@ -153,7 +157,8 @@ internal static class CollectionCopier
         Action<long> onDocuments,
         Action<string, XferTone> log,
         Loc loc,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ISet<string>? existingNames = null)
     {
         if (item.Action == XferAction.Skip)
         {
@@ -162,21 +167,37 @@ internal static class CollectionCopier
         switch (item.Kind)
         {
             case XferObjectKind.View:
-                await CopyViewAsync(target, targetDb, item, cancellationToken).ConfigureAwait(false);
+                await CopyViewAsync(target, targetDb, item, existingNames, cancellationToken).ConfigureAwait(false);
                 return new(0, 0, 0);
             case XferObjectKind.Bucket:
                 {
                     // 先 chunks 后 files:读者从 files 找文件,files 晚到就不会看见"有文件没数据"的半截桶。
                     XferOutcome chunks = await CopyCollectionAsync(source, sourceDb, target, targetDb, $"{item.Name}.chunks",
-                        [], item.Action, options, gate, onDocuments, log, loc, cancellationToken).ConfigureAwait(false);
+                        [], item.Action, options, gate, onDocuments, log, loc, existingNames, cancellationToken).ConfigureAwait(false);
                     XferOutcome files = await CopyCollectionAsync(source, sourceDb, target, targetDb, $"{item.Name}.files",
-                        [], item.Action, options, gate, onDocuments, log, loc, cancellationToken).ConfigureAwait(false);
+                        [], item.Action, options, gate, onDocuments, log, loc, existingNames, cancellationToken).ConfigureAwait(false);
                     return new(chunks.Copied + files.Copied, chunks.Failed + files.Failed, chunks.Indexes + files.Indexes);
                 }
             default:
                 return await CopyCollectionAsync(source, sourceDb, target, targetDb, item.Name, item.Info?.Options ?? [],
-                    item.Action, options, gate, onDocuments, log, loc, cancellationToken).ConfigureAwait(false);
+                    item.Action, options, gate, onDocuments, log, loc, existingNames, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// 目标里有没有这个名字。调用方给了整批开始时列好的名字(<paramref name="known" />)就查它 —— 一批几百个集合时,
+    /// 每个集合都把目标库的集合列表整个拉一遍是 O(n²) 的往返;没给就只按名字过滤着问服务器这一个。
+    /// </summary>
+    private static async Task<bool> ExistsAsync(MongoConnection target, string database, string name, ISet<string>? known, CancellationToken cancellationToken)
+    {
+        if (known is not null)
+        {
+            return known.Contains(name);
+        }
+        using IAsyncCursor<string> cursor = await target.Database(database)
+            .ListCollectionNamesAsync(new ListCollectionNamesOptions { Filter = new BsonDocument("name", name) }, cancellationToken)
+            .ConfigureAwait(false);
+        return await cursor.AnyAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>目标库里已有的集合 / 视图名。</summary>
@@ -201,10 +222,11 @@ internal static class CollectionCopier
         Action<long> onDocuments,
         Action<string, XferTone> log,
         Loc loc,
+        ISet<string>? existingNames,
         CancellationToken cancellationToken)
     {
         IMongoDatabase targetDatabase = target.Database(targetDb);
-        bool exists = (await ExistingNamesAsync(target, targetDb, cancellationToken).ConfigureAwait(false)).Contains(name);
+        bool exists = await ExistsAsync(target, targetDb, name, existingNames, cancellationToken).ConfigureAwait(false);
         bool created = false;
         switch (action)
         {
@@ -223,6 +245,10 @@ internal static class CollectionCopier
                 await CreateAsync(target, targetDb, name, sourceOptions, options, cancellationToken).ConfigureAwait(false);
                 created = true;
                 break;
+        }
+        if (created)
+        {
+            _ = existingNames?.Add(name);
         }
 
         IMongoCollection<BsonDocument> from = source.Collection(sourceDb, name)
@@ -385,9 +411,9 @@ internal static class CollectionCopier
         CancellationToken cancellationToken) =>
         target.RunCommandAsync(database, CreateCommand(name, sourceOptions, options), cancellationToken);
 
-    private static async Task CopyViewAsync(MongoConnection target, string database, XferItem item, CancellationToken cancellationToken)
+    private static async Task CopyViewAsync(MongoConnection target, string database, XferItem item, ISet<string>? existingNames, CancellationToken cancellationToken)
     {
-        bool exists = (await ExistingNamesAsync(target, database, cancellationToken).ConfigureAwait(false)).Contains(item.Name);
+        bool exists = await ExistsAsync(target, database, item.Name, existingNames, cancellationToken).ConfigureAwait(false);
         if (exists)
         {
             if (item.Action != XferAction.Overwrite)
@@ -408,6 +434,7 @@ internal static class CollectionCopier
             command["collation"] = collation;
         }
         _ = await target.RunCommandAsync(database, command, cancellationToken).ConfigureAwait(false);
+        _ = existingNames?.Add(item.Name);
     }
 
     private static async Task<int> CopyIndexesAsync(
