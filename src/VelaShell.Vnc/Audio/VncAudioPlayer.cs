@@ -5,9 +5,11 @@ namespace VelaShell.Vnc.Audio;
 
 /// <summary>
 /// Plays the QEMU Audio stream. The receive loop only hands data over (<see cref="Push"/> never blocks): a worker gathers
-/// it into 40 ms buffers and keeps at most <see cref="MaxOutstanding"/> of them queued at the output, so latency stays
-/// bounded. When the network delivers faster than the device plays (clock drift, a burst after a stall), the newest data
-/// is dropped — QEMU itself drops audio under back-pressure. A device failure stops audio only.
+/// it into 40 ms buffers and keeps at most <see cref="MaxOutstanding"/> of them queued at the output. Latency is bounded
+/// in time, not just in bytes: data that waited longer than <see cref="StaleMs"/> since it was received (a burst after a
+/// network stall, a device that fell behind) is skipped, so playback catches up with the server instead of carrying the
+/// backlog for the rest of the session. QEMU keeps capturing in real time, so late audio is never worth playing. Only when
+/// the hand-over queue itself is full is the newest data dropped. A device failure stops audio only.
 /// </summary>
 internal sealed class VncAudioPlayer : IAsyncDisposable
 {
@@ -16,13 +18,16 @@ internal sealed class VncAudioPlayer : IAsyncDisposable
 
     internal const int ChunkBytes = 44100 * 4 / 25;   // 40 ms of S16 stereo: 7056 bytes, frame-aligned
     internal const int MaxOutstanding = 8;              // 320 ms queued at the device at most
+    /// <summary>Received data older than this when the worker reaches it is skipped (the RDP client uses the same bound).</summary>
+    internal const long StaleMs = 600;
     private const int QueueCapacity = 256;
-    private const long MaxQueuedBytes = 4 * 1024 * 1024;   // about 24 s of audio: a stalled device, not a backlog to keep
+    private const long MaxQueuedBytes = 1024 * 1024;   // about 6 s: only a stalled device fills it, stale data is skipped first
 
     private readonly Func<IAudioOutput> _createOutput;
     private readonly Action<Exception> _failed;
     private readonly Action<string>? _log;
-    private readonly Channel<byte[]?> _queue = Channel.CreateBounded<byte[]?>(new BoundedChannelOptions(QueueCapacity)
+    private readonly Func<long> _now;
+    private readonly Channel<(byte[]? Data, long ReceivedAt)> _queue = Channel.CreateBounded<(byte[]?, long)>(new BoundedChannelOptions(QueueCapacity)
     {
         SingleReader = true,
         FullMode = BoundedChannelFullMode.Wait
@@ -30,25 +35,31 @@ internal sealed class VncAudioPlayer : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _worker;
     private long _dropped;
+    private long _skipped;
     private long _queuedBytes;
     private int _stopped;
 
-    internal VncAudioPlayer(Func<IAudioOutput> createOutput, Action<Exception> failed, Action<string>? log)
+    // now: test seam, a millisecond clock (default Environment.TickCount64).
+    internal VncAudioPlayer(Func<IAudioOutput> createOutput, Action<Exception> failed, Action<string>? log, Func<long>? now = null)
     {
         _createOutput = createOutput;
         _failed = failed;
         _log = log;
+        _now = now ?? (static () => Environment.TickCount64);
         _worker = Task.Run(RunAsync);
     }
 
-    /// <summary>Bytes discarded because the output fell behind.</summary>
+    /// <summary>Bytes discarded because the hand-over queue was full.</summary>
     internal long Dropped => Interlocked.Read(ref _dropped);
+
+    /// <summary>Bytes skipped because they arrived or waited too long to be played in time.</summary>
+    internal long Skipped => Interlocked.Read(ref _skipped);
 
     /// <summary>Queues PCM data (frame-aligned S16 stereo). Never blocks.</summary>
     internal void Push(byte[] data)
     {
         if (Volatile.Read(ref _stopped) != 0 || data.Length == 0) { return; }
-        bool queued = Interlocked.Add(ref _queuedBytes, data.Length) <= MaxQueuedBytes && _queue.Writer.TryWrite(data);
+        bool queued = Interlocked.Add(ref _queuedBytes, data.Length) <= MaxQueuedBytes && _queue.Writer.TryWrite((data, _now()));
         if (!queued)
         {
             _ = Interlocked.Add(ref _queuedBytes, -data.Length);
@@ -62,7 +73,7 @@ internal sealed class VncAudioPlayer : IAsyncDisposable
     /// <summary>The server ended the stream: play what is gathered without waiting for a full buffer.</summary>
     internal void Flush()
     {
-        if (Volatile.Read(ref _stopped) == 0) { _ = _queue.Writer.TryWrite(null); }
+        if (Volatile.Read(ref _stopped) == 0) { _ = _queue.Writer.TryWrite((null, 0)); }
     }
 
     private async Task RunAsync()
@@ -71,13 +82,26 @@ internal sealed class VncAudioPlayer : IAsyncDisposable
         IAudioOutput? output = null;
         var pending = new Queue<Task>();
         var gathered = new ArrayBufferWriter<byte>(ChunkBytes * 2);
+        long skippedRun = 0;
         try
         {
-            await foreach (byte[]? item in _queue.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            await foreach ((byte[]? item, long receivedAt) in _queue.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
                 if (item is not null)
                 {
                     _ = Interlocked.Add(ref _queuedBytes, -item.Length);
+                    if (_now() - receivedAt > StaleMs)
+                    {
+                        // Catch up with the server: late audio would add its delay to everything after it.
+                        _ = Interlocked.Add(ref _skipped, item.Length);
+                        skippedRun += item.Length;
+                        continue;
+                    }
+                    if (skippedRun != 0)
+                    {
+                        _log?.Invoke($"VNC audio fell behind; skipped {skippedRun * 1000 / (Format.BlockAlign * Format.SampleRate)} ms of late audio.");
+                        skippedRun = 0;
+                    }
                     gathered.Write(item);
                 }
                 while (gathered.WrittenCount >= ChunkBytes || (item is null && gathered.WrittenCount >= Format.BlockAlign))

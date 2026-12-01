@@ -1,7 +1,8 @@
 namespace VelaShell.Plugin.Serial;
 
 /// <summary>
-/// 串口的"行规程":换行改写与本地回显。全部是纯字节变换,不碰硬件 ——
+/// 串口的"行规程":收发两个方向的换行改写(本地回显怎么显示见 <see cref="LocalEchoRenderer" />)。
+/// 全部是纯字节变换,不碰硬件 ——
 /// 于是这一层可以脱离真实串口单测,而这恰恰是串口最难验证的部分
 /// (没有 telnetd 那样的环回可用,调研文档 §五.4 记的就是这条)。
 /// <para>
@@ -27,6 +28,9 @@ internal sealed class SerialLineDiscipline(SerialConfig config)
     /// </para>
     /// </summary>
     private bool _swallowLeadingLf;
+
+    /// <summary>上一次**出方向**写入以裸 CR 收尾(已按 <see cref="SerialConfig.EnterMode" /> 发成换行)。</summary>
+    private bool _transmitEndedWithCr;
 
     /// <summary>
     /// 入方向:按 <see cref="SerialConfig.ImplicitLf" /> / <see cref="SerialConfig.ImplicitCr" />
@@ -101,8 +105,8 @@ internal sealed class SerialLineDiscipline(SerialConfig config)
     /// </para>
     /// <para>
     /// 粘贴的 CRLF 文本不会被打成 <c>CR LF LF</c>:CR 后面已经跟着 LF 时不再补。
-    /// 这个判断按**本次写入**的缓冲区做,不跨调用 —— 一次粘贴是一次写入,
-    /// 要跨调用切开 CRLF 得宿主正好在这两个字节之间断开,不会发生。
+    /// 宿主把一大段粘贴分块写入时,CRLF 也可能正好被切在两次写入之间 —— 所以"上一次以裸 CR 收尾"
+    /// 要跨调用记住,下一次若以 LF 开头就吞掉它。调用方须串行调用(会话在写锁里调)。
     /// </para>
     /// </summary>
     /// <param name="data">用户输入的字节。</param>
@@ -115,7 +119,18 @@ internal sealed class SerialLineDiscipline(SerialConfig config)
         }
         ReadOnlySpan<byte> input = data.Span;
         var output = new List<byte>(input.Length + 8);
-        for (int i = 0; i < input.Length; i++)
+        int start = 0;
+        if (_transmitEndedWithCr)
+        {
+            _transmitEndedWithCr = false;
+            // 上一块末尾那个 CR 已经按换行发出去了:这个 LF 是同一个换行的后半截。
+            if (input.Length > 0 && input[0] == Lf)
+            {
+                start = 1;
+            }
+        }
+        _transmitEndedWithCr = input.Length > start && input[^1] == Cr;
+        for (int i = start; i < input.Length; i++)
         {
             byte b = input[i];
             if (b != Cr)
@@ -141,32 +156,6 @@ internal sealed class SerialLineDiscipline(SerialConfig config)
                 default:
                     output.Add(Cr);
                     break;
-            }
-        }
-        return output.ToArray();
-    }
-
-    /// <summary>
-    /// 本地回显要往屏幕上打的字节。
-    /// <para>
-    /// 取的是**改写之后**要上线的那一份,并且把裸 CR 展开成 CR LF ——
-    /// 屏幕上的"回车"必须同时回到行首并下移一行,只回不移的话用户看到的是
-    /// 自己敲的下一行盖在上一行上。这一步只影响显示,不影响线上字节。
-    /// </para>
-    /// </summary>
-    /// <param name="transmitted">已按 <see cref="Transmit" /> 改写过的字节。</param>
-    /// <returns>喂回终端的字节;无需回显时为空。</returns>
-    public static ReadOnlyMemory<byte> BuildEcho(ReadOnlyMemory<byte> transmitted)
-    {
-        ReadOnlySpan<byte> input = transmitted.Span;
-        var output = new List<byte>(input.Length + 4);
-        for (int i = 0; i < input.Length; i++)
-        {
-            byte b = input[i];
-            output.Add(b);
-            if (b == Cr && (i + 1 >= input.Length || input[i + 1] != Lf))
-            {
-                output.Add(Lf);
             }
         }
         return output.ToArray();

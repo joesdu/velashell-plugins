@@ -180,23 +180,43 @@ public sealed class SerialLineDisciplineTests
         Assert.AreSequenceEqual([(byte)'a', Lf], discipline.Transmit("a\r\n"u8.ToArray()).ToArray());
     }
 
-    // ── 本地回显 ────────────────────────────────────────────────────────────
-
     [TestMethod]
-    public void BuildEcho_TurnsABareCrIntoCrLfSoTheCursorAdvances()
+    public void Transmit_CrLf_DoesNotDoubleACrLfSplitAcrossWrites()
     {
-        // 屏幕上的"回车"必须同时回行首并下移;只回不移的话用户敲的下一行会盖住上一行。
-        byte[] echo = SerialLineDiscipline.BuildEcho("hi\r"u8.ToArray()).ToArray();
+        // 宿主分块写入一段粘贴时,CRLF 可能正好切在两块之间:前一块的 CR 已经发成 CR LF,
+        // 后一块开头那个 LF 是同一个换行的后半截,再发就多出一个空行。
+        var discipline = new SerialLineDiscipline(Config(enterMode: SerialEnterMode.CrLf));
 
-        Assert.AreSequenceEqual([(byte)'h', (byte)'i', Cr, Lf], echo);
+        byte[] first = discipline.Transmit("a\r"u8.ToArray()).ToArray();
+        byte[] second = discipline.Transmit("\nb"u8.ToArray()).ToArray();
+
+        Assert.AreSequenceEqual([(byte)'a', Cr, Lf], first);
+        Assert.AreSequenceEqual([(byte)'b'], second);
     }
 
     [TestMethod]
-    public void BuildEcho_LeavesAnExistingCrLfAlone()
+    public void Transmit_Lf_DoesNotDoubleACrLfSplitAcrossWrites()
     {
-        byte[] echo = SerialLineDiscipline.BuildEcho("\r\n"u8.ToArray()).ToArray();
+        var discipline = new SerialLineDiscipline(Config(enterMode: SerialEnterMode.Lf));
 
-        Assert.AreSequenceEqual([Cr, Lf], echo);
+        byte[] first = discipline.Transmit("a\r"u8.ToArray()).ToArray();
+        byte[] second = discipline.Transmit("\nb"u8.ToArray()).ToArray();
+
+        Assert.AreSequenceEqual([(byte)'a', Lf], first);
+        Assert.AreSequenceEqual([(byte)'b'], second);
+    }
+
+    [TestMethod]
+    public void Transmit_OnlySwallowsTheLfImmediatelyAfterASplitCr()
+    {
+        // 前一块不是以 CR 收尾时,下一块开头的 LF 是真的换行,必须照发。
+        var discipline = new SerialLineDiscipline(Config(enterMode: SerialEnterMode.CrLf));
+
+        _ = discipline.Transmit("a\r"u8.ToArray());
+        _ = discipline.Transmit("b"u8.ToArray());
+        byte[] third = discipline.Transmit("\n"u8.ToArray()).ToArray();
+
+        Assert.AreSequenceEqual([Lf], third);
     }
 
     [TestMethod]

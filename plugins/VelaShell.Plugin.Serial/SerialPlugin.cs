@@ -36,13 +36,18 @@ public sealed class SerialPlugin : IVelaPlugin
         _registration = context.Protocols.Register(BuildDescriptor(context), _terminal);
         RegisterCommands(context);
         // 语言切换后重注册:表单标签与命令标题都是插件自己的文案,宿主不会替我们翻。
-        context.Events.LocaleChanged += _ => Reregister();
+        context.Events.LocaleChanged += OnLocaleChanged;
         return Task.CompletedTask;
     }
 
     /// <inheritdoc />
     public Task DeactivateAsync(CancellationToken cancellationToken)
     {
+        // 不退订的话宿主的事件表一直握着本插件实例,可收集 ALC 就卸不掉这份程序集。
+        if (_context is { } context)
+        {
+            context.Events.LocaleChanged -= OnLocaleChanged;
+        }
         foreach (IDisposable command in _commands)
         {
             command.Dispose();
@@ -54,6 +59,9 @@ public sealed class SerialPlugin : IVelaPlugin
         _context = null;
         return Task.CompletedTask;
     }
+
+    /// <summary>语言切换:按新语言重注册。命名方法而不是 lambda —— 停用时要能退订。</summary>
+    private void OnLocaleChanged(string locale) => Reregister();
 
     private void Reregister()
     {

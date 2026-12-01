@@ -112,15 +112,69 @@ public sealed class TelnetNegotiatorTests
     }
 
     [TestMethod]
-    public void DoNaws_AnswersWillAndImmediatelyReportsTheCurrentSize()
+    public void DoNaws_AfterOurWill_IsAnAcknowledgement_AndImmediatelyReportsTheCurrentSize()
     {
         // NAWS 启用后不立刻上报,对端会一直按 80x24 画,直到用户碰巧拉一下窗口。
+        // 这个 DO 是对我们握手里 WILL NAWS 的确认(RFC 1143),不是新请求:不再回 WILL。
         TelnetNegotiator negotiator = Create();
         _ = negotiator.BuildInitialRequests(120, 32);
         (_, byte[] responses) = Process(negotiator, Iac, Do, 31);
         Assert.AreSequenceEqual(
-            new byte[] { Iac, Will, 31, Iac, Sb, 31, 0, 120, 0, 32, Iac, Se }, responses);
+            new byte[] { Iac, Sb, 31, 0, 120, 0, 32, Iac, Se }, responses);
         Assert.IsTrue(negotiator.NawsEnabled);
+    }
+
+    [TestMethod]
+    public void DoNaws_Unsolicited_AnswersWillAndReportsTheSize()
+    {
+        // 对端先开口(我们还没 WILL 过):这才是一个请求,要回 WILL。
+        (_, byte[] responses) = Process(Create(), Iac, Do, 31);
+        Assert.AreSequenceEqual(
+            new byte[] { Iac, Will, 31, Iac, Sb, 31, 0, 80, 0, 24, Iac, Se }, responses);
+    }
+
+    [TestMethod]
+    public void AcknowledgementsOfOurRequests_AreNotAnsweredAgain()
+    {
+        // RFC 1143:握手里的 WILL / DO 得到对端的 DO / WILL 是确认。再回一次虽然合规的对端会忽略,
+        // 但不合规的设备会再确认一次,两边就多刷一轮 —— 而且每一条都是线上的噪声。
+        TelnetNegotiator negotiator = Create();
+        _ = negotiator.BuildInitialRequests(80, 24);
+        (_, byte[] responses) = Process(negotiator,
+            Iac, Will, 1, Iac, Will, 3, Iac, Will, 0,   // 对端确认 ECHO / SGA / BINARY
+            Iac, Do, 24, Iac, Do, 3, Iac, Do, 0);       // 对端确认 TERMINAL-TYPE / SGA / BINARY
+        Assert.IsEmpty(responses);
+        Assert.IsTrue(negotiator.RemoteEcho);
+        Assert.IsTrue(negotiator.RemoteSuppressGoAhead);
+        Assert.IsTrue(negotiator.BinaryOutbound);
+        Assert.IsTrue(negotiator.BinaryInbound);
+    }
+
+    [TestMethod]
+    public void RefusalOfOurRequest_IsNotAnswered()
+    {
+        // 对端拒绝我们的请求时选项本来就没开:状态没变,不回应。
+        TelnetNegotiator negotiator = Create();
+        _ = negotiator.BuildInitialRequests(80, 24);
+        (_, byte[] responses) = Process(negotiator, Iac, Wont, 1, Iac, Dont, 0);
+        Assert.IsEmpty(responses);
+        Assert.IsFalse(negotiator.RemoteEcho);
+        Assert.IsFalse(negotiator.BinaryOutbound);
+    }
+
+    [TestMethod]
+    public void RemoteEcho_CanBeTurnedOffAndOnAgainAfterTheHandshake()
+    {
+        // 典型的口令提示:对端 WILL ECHO(由它"回显",实际不回 = 隐藏口令),输完再 WONT ECHO。
+        // 握手之后的这些都是新请求,必须照常应答。
+        TelnetNegotiator negotiator = Create();
+        _ = negotiator.BuildInitialRequests(80, 24);
+        _ = Process(negotiator, Iac, Will, 1);
+        (_, byte[] off) = Process(negotiator, Iac, Wont, 1);
+        (_, byte[] on) = Process(negotiator, Iac, Will, 1);
+        Assert.AreSequenceEqual(new byte[] { Iac, Dont, 1 }, off);
+        Assert.AreSequenceEqual(new byte[] { Iac, Do, 1 }, on);
+        Assert.IsTrue(negotiator.RemoteEcho);
     }
 
     [TestMethod]
@@ -166,6 +220,39 @@ public sealed class TelnetNegotiatorTests
         TelnetNegotiator negotiator = Create();
         (byte[] data, _) = Process(negotiator, Iac, Sb, 31, 0, Iac, Iac, 0, 24, Iac, Se, (byte)'k');
         Assert.AreSequenceEqual("k"u8.ToArray(), data);
+    }
+
+    [TestMethod]
+    public void Subnegotiation_ThatNeverEnds_IsAbandoned_SoOutputIsNotSwallowedForever()
+    {
+        // 发了 IAC SB 却永远不发 IAC SE 的设备(固件 bug):不设上限的话之后的全部输出都被当成
+        // 子协商吞掉,屏幕从此不动,内存一直涨。
+        TelnetNegotiator negotiator = Create();
+        _ = Process(negotiator, Iac, Sb, 24);
+        _ = Process(negotiator, [.. Enumerable.Repeat((byte)'x', TelnetNegotiator.MaxSubnegotiation)]);
+        (byte[] data, _) = Process(negotiator, "hello"u8.ToArray());
+        Assert.AreSequenceEqual("hello"u8.ToArray(), data);
+    }
+
+    [TestMethod]
+    public void Subnegotiation_ThatIsLargeButTerminated_DoesNotLeakIntoData()
+    {
+        // 超过保存上限的载荷不再存,但仍要找到它的 IAC SE —— 后面的数据一个字节都不能少。
+        TelnetNegotiator negotiator = Create();
+        byte[] large = [Iac, Sb, 201, .. Enumerable.Repeat((byte)'j', TelnetNegotiator.MaxStoredSubnegotiation * 4), Iac, Se, (byte)'k'];
+        (byte[] data, byte[] responses) = Process(negotiator, large);
+        Assert.AreSequenceEqual("k"u8.ToArray(), data);
+        Assert.IsEmpty(responses);
+    }
+
+    [TestMethod]
+    public void EncodeOutbound_CrLfSplitAcrossWrites_IsNotDoubled()
+    {
+        // 粘贴的 CRLF 恰好被切在两次写入之间:前一次已经替裸 CR 补了 LF,后一次开头的 LF 要吞掉。
+        TelnetNegotiator negotiator = Create(binary: false);
+        Assert.AreSequenceEqual("a\r\n"u8.ToArray(), negotiator.EncodeOutbound("a\r"u8));
+        Assert.AreSequenceEqual("b"u8.ToArray(), negotiator.EncodeOutbound("\nb"u8));
+        Assert.AreSequenceEqual("\n"u8.ToArray(), negotiator.EncodeOutbound("\n"u8), "只吞紧跟在那个 CR 后面的一个 LF");
     }
 
     [TestMethod]

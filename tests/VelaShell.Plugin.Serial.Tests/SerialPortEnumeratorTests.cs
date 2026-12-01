@@ -112,4 +112,23 @@ public sealed class SerialPortEnumeratorTests
         Assert.AreEqual("COM3", new SerialPortInfo("COM3", string.Empty).Label);
         Assert.AreEqual("CH340 (COM3)", new SerialPortInfo("COM3", "CH340").Label);
     }
+
+    [TestMethod]
+    public void PreferCallOutDevice_SwapsAMacDialInDeviceForItsCallOutTwin()
+    {
+        // /dev/tty.* 打开时会一直等 DCD 载波:手输或旧配置里的 tty.* 换成同一硬件的 cu.*。
+        Assert.AreEqual("/dev/cu.usbserial-A50285BI",
+            SystemSerialPortHandle.PreferCallOutDevice("/dev/tty.usbserial-A50285BI", isMacOs: true, static _ => true));
+    }
+
+    [TestMethod]
+    public void PreferCallOutDevice_LeavesEverythingElseAlone()
+    {
+        Assert.AreEqual("/dev/tty.usbserial", SystemSerialPortHandle.PreferCallOutDevice("/dev/tty.usbserial", isMacOs: true, static _ => false),
+            "没有对应的 cu.* 时保持原样");
+        Assert.AreEqual("/dev/tty.usbserial", SystemSerialPortHandle.PreferCallOutDevice("/dev/tty.usbserial", isMacOs: false, static _ => true),
+            "只有 macOS 有 dial-in / call-out 之分");
+        Assert.AreEqual("/dev/ttyUSB0", SystemSerialPortHandle.PreferCallOutDevice("/dev/ttyUSB0", isMacOs: true, static _ => true));
+        Assert.AreEqual("COM3", SystemSerialPortHandle.PreferCallOutDevice("COM3", isMacOs: true, static _ => true));
+    }
 }

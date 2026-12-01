@@ -15,24 +15,41 @@ namespace VelaShell.Plugin.Telnet;
 /// (若把回显攒在旁路缓冲里,阻塞在套接字读上的读取方根本不会醒)。
 /// </para>
 /// <para>
+/// 通道**有上限**:对端可以按网速往外吐(<c>cat</c> 一个大文件),宿主的终端引擎未必跟得上。
+/// 满了就让泵停下来不读套接字,压力经 TCP 窗口顶回对端;不设上限的话,这些数据只会全部堆在内存里。
+/// </para>
+/// <para>
 /// 写侧串行化(<see cref="_writeGate" />):用户按键、NAWS 子协商、协商应答都是写,
-/// 交织会把一个帧撕成两半 —— 对端看到的就是半个 IAC 序列。
+/// 交织会把一个帧撕成两半 —— 对端看到的就是半个 IAC 序列。编码(跨写入记着 CR 状态)与
+/// 本地回显(跨写入记着控制序列状态)也在这把锁里做,顺序才对得上。
 /// </para>
 /// </summary>
 internal sealed class TelnetSession : IProtocolTerminalSession
 {
+    /// <summary>读泵一次最多读的字节数。</summary>
+    private const int ReadChunkSize = 16384;
+
+    /// <summary>输出通道最多积压的块数:最坏约 64 × 16KB = 1MB。</summary>
+    private const int OutputCapacity = 64;
+
     private readonly Stream _stream;
     private readonly TelnetNegotiator _negotiator;
     private readonly TelnetConfig _config;
     private readonly IPluginLogger _log;
+    private readonly LocalEchoRenderer _echo = new();
     private readonly CancellationTokenSource _lifetime = new();
     private readonly SemaphoreSlim _writeGate = new(1, 1);
-    private readonly Channel<byte[]> _output = Channel.CreateUnbounded<byte[]>(
-        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+    private readonly Channel<byte[]> _output = Channel.CreateBounded<byte[]>(
+        new BoundedChannelOptions(OutputCapacity)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.Wait
+        });
 
     private ReadOnlyMemory<byte> _carry;
     private Task? _pump;
-    private volatile bool _disposed;
+    private int _disposed;
 
     private TelnetSession(Stream stream, TelnetConfig config, IPluginLogger log)
     {
@@ -41,6 +58,8 @@ internal sealed class TelnetSession : IProtocolTerminalSession
         _log = log;
         _negotiator = new(config);
     }
+
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     /// <summary>建立连接并发出第一批协商;端点不可达时抛 <see cref="ProtocolConnectionException" />。</summary>
     /// <param name="host">主机名或 IP。</param>
@@ -89,9 +108,14 @@ internal sealed class TelnetSession : IProtocolTerminalSession
             await stream.WriteAsync(hello, cancellationToken).ConfigureAwait(false);
             await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
+            // 取消也一样要关:连接已经建立,不关就是一条没人要的 TCP 连接一直挂着。
             await session.DisposeAsync().ConfigureAwait(false);
+            if (ex is OperationCanceledException)
+            {
+                throw;
+            }
             throw new ProtocolConnectionException($"{host}:{port} — {ex.Message}", ex);
         }
         session._pump = Task.Run(() => session.PumpAsync(), CancellationToken.None);
@@ -124,44 +148,46 @@ internal sealed class TelnetSession : IProtocolTerminalSession
     }
 
     /// <inheritdoc />
-    public async ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
+    public ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
     {
-        if (_disposed || data.IsEmpty)
+        if (IsDisposed || data.IsEmpty)
         {
-            return;
+            return ValueTask.CompletedTask;
         }
-        byte[] encoded = _negotiator.EncodeOutbound(data.Span);
-        await SendAsync(encoded, cancellationToken).ConfigureAwait(false);
+        return new(UnderWriteGateAsync(async token =>
+        {
+            await WriteWireAsync(_negotiator.EncodeOutbound(data.Span), token).ConfigureAwait(false);
 
-        // 本地回显:对端没接管回显时,用户敲的字得由我们显示出来,否则就是"打字看不见"。
-        // 回显的是**用户原始字节**,不是编码后的线上字节(那里可能刚补过 LF、双写过 0xFF)。
-        if (ShouldEchoLocally())
-        {
-            _ = _output.Writer.TryWrite(data.ToArray());
-        }
+            // 本地回显:对端没接管回显时,用户敲的字得由我们显示出来,否则就是"打字看不见"。
+            // 回显的是**用户原始字节**翻成的显示内容,不是编码后的线上字节(那里可能刚补过 LF、双写过 0xFF)。
+            if (ShouldEchoLocally() && _echo.Render(data.Span) is { Length: > 0 } echo)
+            {
+                await DeliverAsync(echo, token).ConfigureAwait(false);
+            }
+        }, cancellationToken));
     }
 
     /// <inheritdoc />
-    public async ValueTask ResizeAsync(int columns, int rows, CancellationToken cancellationToken = default)
+    public ValueTask ResizeAsync(int columns, int rows, CancellationToken cancellationToken = default)
     {
-        if (_disposed)
+        if (IsDisposed)
         {
-            return;
+            return ValueTask.CompletedTask;
         }
-        if (_negotiator.BuildWindowSize(columns, rows) is { Length: > 0 } frame)
-        {
-            await SendAsync(frame, cancellationToken).ConfigureAwait(false);
-        }
+        // 在写锁里取帧:两次并发的尺寸变化按取帧的顺序上线,对端最后看到的就是最后一次。
+        return new(UnderWriteGateAsync(token =>
+            _negotiator.BuildWindowSize(columns, rows) is { Length: > 0 } frame
+                ? WriteWireAsync(frame, token)
+                : Task.CompletedTask, cancellationToken));
     }
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
-        _disposed = true;
         await _lifetime.CancelAsync().ConfigureAwait(false);
         try
         {
@@ -201,36 +227,76 @@ internal sealed class TelnetSession : IProtocolTerminalSession
         _ => !_negotiator.RemoteEcho
     };
 
-    private async Task SendAsync(byte[] payload, CancellationToken cancellationToken)
+    /// <summary>
+    /// 在写锁里执行一次写侧动作。会话正在关或已关时静默放弃:关闭与写并发是常态
+    /// (用户关标签的同时还有按键、尺寸变化在路上),那时抛出的 <see cref="ObjectDisposedException" />
+    /// 或取消异常只会变成宿主日志里的噪声。调用方自己的令牌被取消时照常抛出。
+    /// </summary>
+    private async Task UnderWriteGateAsync(Func<CancellationToken, Task> action, CancellationToken cancellationToken)
+    {
+        CancellationTokenSource linked;
+        try
+        {
+            linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+        }
+        catch (ObjectDisposedException)
+        {
+            return; // 已关。
+        }
+        using (linked)
+        {
+            try
+            {
+                await _writeGate.WaitAsync(linked.Token).ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            catch (OperationCanceledException) when (_lifetime.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            try
+            {
+                await action(linked.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or SocketException or ChannelClosedException)
+            {
+                // 连接已断:读侧的 EOF 才是权威结论,这里只丢弃这一次写。
+                _log.Debug($"Telnet write failed: {ex.Message}");
+            }
+            catch (OperationCanceledException) when (_lifetime.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                // 会话正在关。
+            }
+            finally
+            {
+                // Dispose 与写并发时信号量可能已释放,吞掉这一次。
+                try
+                {
+                    _ = _writeGate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+    }
+
+    private async Task WriteWireAsync(byte[] payload, CancellationToken cancellationToken)
     {
         if (payload.Length == 0)
         {
             return;
         }
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
-        await _writeGate.WaitAsync(linked.Token).ConfigureAwait(false);
-        try
-        {
-            await _stream.WriteAsync(payload, linked.Token).ConfigureAwait(false);
-            await _stream.FlushAsync(linked.Token).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException or SocketException)
-        {
-            // 连接已断:读侧的 EOF 才是权威结论,这里只丢弃这一次写。
-            _log.Debug($"Telnet write failed: {ex.Message}");
-        }
-        finally
-        {
-            // Dispose 与写并发时信号量可能已释放,吞掉这一次。
-            try
-            {
-                _ = _writeGate.Release();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-        }
+        await _stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+        await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>把一块显示数据交给读取方;通道满时等(而不是丢)。</summary>
+    private ValueTask DeliverAsync(byte[] chunk, CancellationToken cancellationToken) =>
+        _output.Writer.TryWrite(chunk) ? ValueTask.CompletedTask : _output.Writer.WriteAsync(chunk, cancellationToken);
 
     /// <summary>
     /// 读泵:套接字 → 协商状态机 → 净数据进通道。任何异常都归一化成"结束"
@@ -238,14 +304,15 @@ internal sealed class TelnetSession : IProtocolTerminalSession
     /// </summary>
     private async Task PumpAsync()
     {
-        byte[] buffer = new byte[16384];
+        byte[] buffer = new byte[ReadChunkSize];
         List<byte> data = [];
         List<byte> responses = [];
         try
         {
-            while (!_lifetime.IsCancellationRequested)
+            CancellationToken token = _lifetime.Token;
+            while (!token.IsCancellationRequested)
             {
-                int read = await _stream.ReadAsync(buffer, _lifetime.Token).ConfigureAwait(false);
+                int read = await _stream.ReadAsync(buffer, token).ConfigureAwait(false);
                 if (read <= 0)
                 {
                     break; // 对端关闭。
@@ -255,16 +322,18 @@ internal sealed class TelnetSession : IProtocolTerminalSession
                 _negotiator.Process(buffer.AsSpan(0, read), data, responses);
                 if (responses.Count > 0)
                 {
-                    await SendAsync([.. responses], _lifetime.Token).ConfigureAwait(false);
+                    byte[] reply = [.. responses];
+                    await UnderWriteGateAsync(ct => WriteWireAsync(reply, ct), token).ConfigureAwait(false);
                 }
                 if (data.Count > 0)
                 {
-                    _ = _output.Writer.TryWrite([.. data]);
+                    // 满了就在这里等:泵不再读套接字,TCP 窗口把压力顶回对端。
+                    await DeliverAsync([.. data], token).ConfigureAwait(false);
                 }
             }
         }
         catch (Exception ex) when (ex is OperationCanceledException or IOException
-                                       or ObjectDisposedException or SocketException)
+                                       or ObjectDisposedException or SocketException or ChannelClosedException)
         {
             // 正常收尾路径:关标签、对端 RST、进程退出。
         }

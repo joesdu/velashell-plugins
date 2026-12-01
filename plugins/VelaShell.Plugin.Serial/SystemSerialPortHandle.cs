@@ -71,7 +71,8 @@ internal sealed class SystemSerialPortHandle : ISerialPortHandle
     public static ISerialPortHandle Open(SerialConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
-        var port = new SerialPort(config.PortName, config.BaudRate, config.Parity, config.DataBits, config.StopBits)
+        string portName = PreferCallOutDevice(config.PortName, OperatingSystem.IsMacOS(), File.Exists);
+        var port = new SerialPort(portName, config.BaudRate, config.Parity, config.DataBits, config.StopBits)
         {
             Handshake = config.Handshake,
             ReadTimeout = ReadTimeoutMs,
@@ -106,6 +107,30 @@ internal sealed class SystemSerialPortHandle : ISerialPortHandle
             throw;
         }
         return new SystemSerialPortHandle(port);
+    }
+
+    /// <summary>
+    /// macOS 上把 dial-in 设备 <c>/dev/tty.xxx</c> 换成对应的 call-out 设备 <c>/dev/cu.xxx</c>。
+    /// <para>
+    /// 下拉里只列 <c>cu.*</c>(见 <see cref="SerialPortEnumerator" />),但端口名允许手输,
+    /// 旧配置里也可能存着 <c>tty.*</c>:打开 dial-in 设备会**一直阻塞到 DCD 载波出现**,
+    /// 对着没接线的 USB 适配器就是"点了连接永远没反应"。两者是同一个硬件,换过去没有任何损失;
+    /// 找不到对应的 <c>cu.*</c> 时保持原样。
+    /// </para>
+    /// </summary>
+    /// <param name="portName">表单里的端口名。</param>
+    /// <param name="isMacOs">是否 macOS(单测注入)。</param>
+    /// <param name="exists">设备文件是否存在(单测注入)。</param>
+    /// <returns>实际要打开的端口名。</returns>
+    internal static string PreferCallOutDevice(string portName, bool isMacOs, Func<string, bool> exists)
+    {
+        const string DialIn = "/dev/tty.";
+        if (!isMacOs || !portName.StartsWith(DialIn, StringComparison.Ordinal) || portName.Length == DialIn.Length)
+        {
+            return portName;
+        }
+        string callOut = "/dev/cu." + portName[DialIn.Length..];
+        return exists(callOut) ? callOut : portName;
     }
 
     /// <inheritdoc />

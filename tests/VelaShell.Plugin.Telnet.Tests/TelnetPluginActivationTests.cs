@@ -27,6 +27,31 @@ public sealed class TelnetPluginActivationTests
     }
 
     [TestMethod]
+    public void Deactivate_ReleasesThePluginFromTheHostEvents()
+    {
+        // 语言切换的订阅不退订,宿主的事件表就一直握着插件实例,可收集 ALC 卸不掉这份程序集。
+        using TestPluginContext context = NewContext();
+        WeakReference plugin = ActivateThenDeactivate(context);
+
+        for (int i = 0; i < 5 && plugin.IsAlive; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+
+        Assert.IsFalse(plugin.IsAlive, "停用后插件实例仍被宿主对象引用着");
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static WeakReference ActivateThenDeactivate(TestPluginContext context)
+    {
+        var plugin = new TelnetPlugin();
+        plugin.ActivateAsync(context, CancellationToken.None).GetAwaiter().GetResult();
+        plugin.DeactivateAsync(CancellationToken.None).GetAwaiter().GetResult();
+        return new WeakReference(plugin);
+    }
+
+    [TestMethod]
     public async Task Activate_RegistersATerminalProtocolUnderThePluginId()
     {
         using TestPluginContext context = NewContext();

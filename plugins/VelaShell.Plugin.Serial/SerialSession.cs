@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Threading.Channels;
 using VelaShell.PluginSdk.Logging;
 using VelaShell.PluginSdk.Protocols;
@@ -34,6 +35,7 @@ internal sealed class SerialSession : IProtocolTerminalSession
     private readonly ISerialPortHandle _port;
     private readonly SerialConfig _config;
     private readonly SerialLineDiscipline _discipline;
+    private readonly LocalEchoRenderer _echo = new();
     private readonly IPluginLogger _log;
 
     /// <summary>
@@ -92,6 +94,10 @@ internal sealed class SerialSession : IProtocolTerminalSession
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(log);
         ISerialPortHandle port = (open ?? SystemSerialPortHandle.Open)(config);
+        if (!string.Equals(port.PortName, config.PortName, StringComparison.Ordinal))
+        {
+            log.Info($"Serial {config.PortName}: opened {port.PortName} instead (the dial-in tty.* device waits for carrier).");
+        }
         log.Info($"Serial {port.PortName} opened at {config.BaudRate} {config.DataBits}{Describe(config)} " +
                  $"(flow={config.Handshake}, dtr={config.Dtr}, rts={config.Rts})");
         return new(port, config, log);
@@ -137,22 +143,29 @@ internal sealed class SerialSession : IProtocolTerminalSession
             return;
         }
         Activity?.Invoke(this);
-        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (!await EnterWriteGateAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
         try
         {
             ReadOnlyMemory<byte> payload = _discipline.Transmit(data);
-            if (_config.LocalEcho)
+            if (_config.LocalEcho && _echo.Render(payload.Span) is { Length: > 0 } echo)
             {
                 // 先回显再上线:设备的响应总是晚于我们自己的键入,顺序天然正确。
-                _ = _inbound.Writer.TryWrite(SerialLineDiscipline.BuildEcho(payload).ToArray());
+                // 回显的是**改写之后**上线的那一份,按屏幕该有的样子画(回车换行、退格擦字)。
+                _ = _inbound.Writer.TryWrite(echo);
             }
+            byte[] bytes = payload.ToArray();
             if (_config.IsPaced)
             {
-                await WritePacedAsync(payload, cancellationToken).ConfigureAwait(false);
+                // 节流写可能持续数秒到数分钟,而且字节间隔要比系统定时器精细(见 WritePaced),
+                // 放在一条专用线程上做:既不占线程池,也绝不会在调用方(可能是界面线程)上阻塞。
+                await Task.Factory.StartNew(() => WritePaced(bytes, cancellationToken), cancellationToken,
+                    TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
             }
             else
             {
-                byte[] bytes = payload.ToArray();
                 await Task.Run(() => _port.Write(bytes, 0, bytes.Length), cancellationToken).ConfigureAwait(false);
             }
         }
@@ -173,7 +186,7 @@ internal sealed class SerialSession : IProtocolTerminalSession
         }
         finally
         {
-            _ = _writeGate.Release();
+            ExitWriteGate();
         }
     }
 
@@ -341,28 +354,77 @@ internal sealed class SerialSession : IProtocolTerminalSession
     /// (Cisco/华为控制台、单片机 bootloader)粘一段配置进去,不节流就是丢字符 ——
     /// 而且丢在哪儿全看运气。两个延时默认都是 0,此时这条路径整个不进。
     /// </para>
+    /// <para>
+    /// 跑在专用线程上(见 <see cref="WriteAsync" />),等待用 <see cref="PacingWait" /> 而不是
+    /// <see cref="Task.Delay(TimeSpan)" />:后者在 Windows 上的实际粒度约 15.6ms,
+    /// 用户填"每字节 1ms"会变成 15ms,一段粘贴慢十几倍。会话一关就停,不把剩下的字节写完。
+    /// </para>
     /// </summary>
-    /// <param name="payload">要写的字节。</param>
+    /// <param name="data">要写的字节。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    private async Task WritePacedAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
+    private void WritePaced(byte[] data, CancellationToken cancellationToken)
     {
         byte[] one = new byte[1];
-        ReadOnlyMemory<byte> data = payload;
         for (int i = 0; i < data.Length; i++)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            one[0] = data.Span[i];
-            // 第一次 await 之前先让出:WriteAsync 可能是在界面线程上被调用的,
-            // 而下面的 Write 是阻塞的。
-            if (_config.TxDelayPerByte > TimeSpan.Zero || i == 0)
+            ThrowIfStopped(cancellationToken);
+            if (i > 0 && _config.TxDelayPerByte > TimeSpan.Zero)
             {
-                await Task.Delay(_config.TxDelayPerByte, cancellationToken).ConfigureAwait(false);
+                PacingWait(_config.TxDelayPerByte, cancellationToken);
+                ThrowIfStopped(cancellationToken);
             }
+            one[0] = data[i];
             _port.Write(one, 0, 1);
-            if (_config.TxDelayPerLine > TimeSpan.Zero && one[0] is 0x0A or 0x0D)
+            if (_config.TxDelayPerLine > TimeSpan.Zero && EndsLine(data, i))
             {
-                await Task.Delay(_config.TxDelayPerLine, cancellationToken).ConfigureAwait(false);
+                PacingWait(_config.TxDelayPerLine, cancellationToken);
             }
+        }
+    }
+
+    /// <summary>
+    /// 这个字节是否结束一行:LF,或者后面不跟 LF 的 CR。CR LF 只算一行 ——
+    /// 否则"回车发 CR LF"时每行要等两次行间隔。
+    /// </summary>
+    internal static bool EndsLine(ReadOnlySpan<byte> data, int index) =>
+        data[index] == 0x0A || (data[index] == 0x0D && (index + 1 >= data.Length || data[index + 1] != 0x0A));
+
+    private void ThrowIfStopped(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_closing)
+        {
+            throw new OperationCanceledException("The serial session is closing.");
+        }
+    }
+
+    /// <summary>
+    /// 毫秒级精确等待:长的部分交给内核等(可被取消唤醒),最后不到一个系统定时器周期的那段自旋。
+    /// 自旋只在用户开了节流、且正在发送时发生,总量不超过用户自己设的延时。
+    /// </summary>
+    internal static void PacingWait(TimeSpan delay, CancellationToken cancellationToken)
+    {
+        // Windows 默认定时器周期约 15.6ms;留出一个周期的余量给自旋,别让内核等待睡过头。
+        const long CoarseSleepMarginMs = 16;
+        long deadline = Stopwatch.GetTimestamp() + (long)(delay.TotalSeconds * Stopwatch.Frequency);
+        while (true)
+        {
+            long remainingMs = (deadline - Stopwatch.GetTimestamp()) * 1000 / Stopwatch.Frequency;
+            if (remainingMs <= CoarseSleepMarginMs)
+            {
+                break;
+            }
+            if (cancellationToken.WaitHandle.WaitOne((int)(remainingMs - CoarseSleepMarginMs)))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+        var spinner = new SpinWait();
+        while (Stopwatch.GetTimestamp() < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // sleep1Threshold = -1:只让出不睡眠,Sleep(1) 本身在 Windows 上就会睡一个定时器周期。
+            spinner.SpinOnce(sleep1Threshold: -1);
         }
     }
 
@@ -381,11 +443,10 @@ internal sealed class SerialSession : IProtocolTerminalSession
     /// <summary>控制线动作的公共外壳:与写共用同一把锁,关了就静默不做,异常只记日志。</summary>
     private async Task<bool> OnLineAsync(Func<Task> action, CancellationToken cancellationToken)
     {
-        if (!IsOpen)
+        if (!IsOpen || !await EnterWriteGateAsync(cancellationToken).ConfigureAwait(false))
         {
             return false;
         }
-        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             await action().ConfigureAwait(false);
@@ -398,7 +459,36 @@ internal sealed class SerialSession : IProtocolTerminalSession
         }
         finally
         {
+            ExitWriteGate();
+        }
+    }
+
+    /// <summary>
+    /// 进写锁。会话关闭时锁会被释放掉,而关闭与写并发是常态(关标签时还有按键在路上):
+    /// 那时返回 false 让调用方静默放弃,而不是把 <see cref="ObjectDisposedException" /> 抛给宿主。
+    /// </summary>
+    private async Task<bool> EnterWriteGateAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
+    private void ExitWriteGate()
+    {
+        try
+        {
             _ = _writeGate.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+            // 会话在这次写进行期间关掉了。
         }
     }
 
