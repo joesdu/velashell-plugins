@@ -2,6 +2,23 @@
 
 > 给 AI 代理与新加入者的操作约定。**动手之前先读完本文件,以及它指向的文档。**
 
+## 零、红线速查
+
+> 最容易被漏掉的硬规则:动手前逐条对照,提交前再对一遍。细则见后文各节,与后文冲突时以后文为准。
+
+1. **提交信息与 PR 描述不附加 AI 工具署名**:不加 `Co-Authored-By: Claude …`,也不加 `🤖 Generated with Claude Code` 之类的行。
+2. **改了行为、接口、配置项、命令行、构建流程或版本纪律,必须同时在 velashell-docs 提 PR**(`zh/` 与 `en/` 一起改,两个 PR 正文互相引用);各插件的设计取证在 velashell-docs,改了设计取舍要回写对应那篇。
+3. **统一发布列车**:一次 Release,所有插件同一个版本号(`VelaPluginsVersion`),它就是各插件 `plugin.json` 里的 `version`。只用 `pwsh scripts/Set-Version.ps1 <版本>` 写,不要手改;CI 有「Version consistency check」,手改会红。
+4. **SDK 版本不是 `VelaPluginsVersion`**:它是 `Directory.Packages.props` 里 `VelaShell.PluginSdk.Build` 与 `VelaShell.PluginSdk.Testing` 两行的字面量(同一个号),`Directory.Build.props` 里不要加 `VelaSdkVersion`。
+5. **需要 SDK 里还没发布的契约时,编译不过是预期内的**:不要 `dotnet pack` 本地包、不要加本地 NuGet 源、不要把版本指到还不存在的号,只交代「需要先发一版 SDK」。
+6. **RDP 协议栈(`src/VelaShell.Rdp`)的行为依据只有微软协议规范与真实 Windows 服务器实测**:不要把 FreeRDP 等开源实现当依据或写进注释;文件头与 `THIRD-PARTY-NOTICES.txt` 里的「Code adapted from FreeRDP」是来源声明,不许删,新增改编代码要同步登记。
+7. **三个平台(Windows / macOS / Linux)行为必须一致**:`OperatingSystem.Is*` 分支要写明原因,并有该平台上真实运行过的测试或实测记录。
+8. **调用的实参列表里不许出现 `await`**(如 `Assert.AreSequenceEqual(content, await …)`):`byte[]` / 集合实参会隐式转成 `ReadOnlySpan<T>`,`await` 真挂起后它变空,编译器不报,表现为「本地绿、CI 红」。先 `await` 到局部变量。
+9. **P/Invoke 用 `LibraryImport`**:显式写 `EntryPoint`(不靠 A/W 后缀探测)、字符串编码与 `SetLastError`;目前仅 Rdp 的 `WindowsVirtualFileClipboard.cs` 因 COM 封送保留 `DllImport`,新增 `DllImport` 必须在旁边写明具体限制。
+10. **配色走宿主的 `Vela*` 令牌**(`DynamicResource`,取自宿主 `DESIGN.md`),不发明新令牌;新增界面不要写死色值。现有的字面色值是历史遗留,碰到时优先改成令牌:Redis 的 `RedisPanelStyles.axaml`(按键类型着色)与 `RedisWorkspaceView.axaml`(三处 `#B0000000` 遮罩)、Mongo 图表系列色、DockerPanel 的 `DockerBrand` 品牌色与 `#01000000` 命中测试面。`tests/*/HostTheme/` 里的色值是测试对宿主令牌的仿制,不算。
+11. **出包后 CI 会检查**:`.vpx` 里不得泄漏共享程序集,RDP 的托管 GFX 依赖与声明文件、VNC 引擎必须随包;新增依赖要同时核对这几项。
+12. **`dev` 上没有未合并的 PR 时,一律直接在 `dev` 提交,并从 `dev` 创建 PR 合并到 `main`**,不要为此另开 `feat/xxx` / `fix/xxx` 分支;PR 描述写明主要改动,以及是否涉及文档(涉及则附文档链接)。
+
 ## 一、开工前必读:velashell-docs
 
 VelaShell 生态的**全部文档**集中在一个仓库:
@@ -139,3 +156,4 @@ Assert.AreSequenceEqual(content, downloaded);
 ### 提交约束
 
 - **所有提交信息与 PR 描述都不要附加 Claude Code 等 AI 工具的作者信息** —— 不加 `Co-Authored-By: Claude …` 行,也不加 `🤖 Generated with Claude Code` 之类的署名。VelaShell 下所有仓库一致适用。
+- **`dev` 分支上没有未合并的 PR 时,提交与建 PR 都走 `dev`**:直接在 `dev` 上提交,再从 `dev` 创建 PR 合并到 `main`,无需另开分支来合并。只有 `dev` 上已经有未合并的 PR、需要并行处理另一件独立的事时,才按 `feat/xxx` / `fix/xxx` 另开分支(`xxx` 为简短英文描述,不许用中文)。
